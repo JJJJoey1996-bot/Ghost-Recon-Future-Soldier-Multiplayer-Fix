@@ -1,0 +1,14 @@
+# Only the sources and docs belong here. Everything else at the top level stays out:
+# the game's own files when this sits in a game install, _MacDev/ (toolchains), release/ (packages).
+/*
+!/.gitignore
+!/README.md
+!/README.zh-CN.md
+!/CLAUDE.md
+!/screenshots/
+!/GRFS_PC_Patch/
+!/cross-com-enhanced/
+!/re/
+/re/out/
+/re/.claude/
+.DS_Store
