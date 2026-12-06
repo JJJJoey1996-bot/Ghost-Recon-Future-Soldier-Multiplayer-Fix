@@ -1,0 +1,36 @@
+# Cross-Com server settings. Save as crosscom-server.toml next to the server, or pass
+# --config FILE. Every setting is optional; these are the defaults.
+
+# This server's address as players reach it: a host name or an IP address.
+public_address = "127.0.0.1"
+
+# The address to listen on: all of the machine's.
+listen_ip = "0.0.0.0"
+
+# The online config service (HTTP). The game always asks on port 80.
+http_port = 80
+
+# Signing in, and the game's online services (both UDP).
+auth_port = 21030
+secure_port = 21031
+
+# The accounts database (SQLite).
+database = "crosscom.db"
+
+# error, warning, info, debug or trace.
+log_level = "info"
+
+# Reverse proxies in front of the HTTP side (such as Caddy, for HTTPS), by address or network.
+# Their X-Forwarded-For names the client, and passwords through them are taken only over HTTPS.
+# For example ["172.31.80.10"] (docker/compose.https.yaml sets this).
+trusted_proxies = []
+
+# The oldest Cross-Com release whose launcher and game client may sign in (older ones are told to
+# update); "off" lets any in. Unset: this server's own release.
+# min_client_version = "0.1.4"
+
+# UDP ports the relay uses for players whose games can't reach each other, one per player it
+# carries at once (docs/hosting.md#the-relay); "off" for none. Unset: the 16 after secure_port.
+# relay_ports = "21032-21047"
+# Every player's matches through the relay, not only those who need it.
+# relay_all = false

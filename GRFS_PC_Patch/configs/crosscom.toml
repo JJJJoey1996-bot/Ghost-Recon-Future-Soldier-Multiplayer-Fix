@@ -1,0 +1,48 @@
+# Cross-Com Enhanced 社区服务器与 Steam SDR 增量中继配置（简体中文版）
+# 本文件由游戏根目录下的 ubiorbitapi_r2_loader.dll / uplay_r1_loader.dll 读取。
+
+# 社区服务器地址：
+# - 默认 "127.0.0.1:21080" 使用随包内置的本地 Cross-Com 服务器（配合 Steam SDR 中继联机）
+# - 如需连接公网社区服务器（例："grfs.example.com"），可直接修改此处地址并将 steam_relay = false
+server = "127.0.0.1:21080"
+
+# 登录账号凭据（最多 79 字符；本地服务器会自动注册此账号；首次进游戏请按 F5 -> 账号 改为你的唯一昵称）
+username = "Ghost"
+password = "offline"
+cd_key = "GRFS-OFFL-INE0-0000"
+
+# 游戏内设置面板语言（F5 打开）："zh-CN"（简体中文）或 "en"（英文）
+language = "zh-CN"
+
+# 本地离线存档目录（相对于游戏目录，或绝对路径；留空时优先使用游戏目录下的 GRFSFIX_Saves）
+save_dir = "GRFSFIX_Saves"
+
+# 启用游戏内 F5 社区服务器设置悬浮面板（true / false）
+overlay = true
+overlay_key = "F5"
+
+# 快速对战（排名赛）开局所需最低人数（2 ~ 12，小规模社区建议设为 2）
+quick_match_min_players = 2
+
+# 是否跳过开场三段启动动画（true / false）
+skip_intro_videos = false
+
+# 日志级别（error / warn / info / debug / trace），日志输出至 crosscom.log
+log_level = "info"
+
+# 是否自动上传运行日志至社区服务器（本地/中继模式建议 false）
+send_logs = false
+
+# 公网直连模式下自动请求路由器 UPnP/PCP/NAT-PMP 端口转发 UDP 2346
+port_forwarding = true
+
+# === 增量功能：本地社区服务器 + Steam Spacewar SDR 中继 ===
+# 当 server 为 127.0.0.1 / localhost 时自动拉起随包的 GRFSFIX_Server\crosscom-server.exe
+auto_local_server = true
+
+# 开启 Valve Steam SDR 加密中继（AppID 480 Spacewar，通过独立进程 grfsfix_steam_bridge.exe 运行）
+# 支持 Steam 好友右键“加入游戏”及穿透对称 NAT（设为 false 即退回纯正 Cross-Com 直连社区服务器模式）
+steam_relay = true
+
+# Steam 大厅策略："auto"（优先加入好友房间，无则自动建房）、"host"（始终建房）、"join"（始终搜房加入）
+steam_lobby_mode = "auto"

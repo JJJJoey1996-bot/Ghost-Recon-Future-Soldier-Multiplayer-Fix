@@ -1,0 +1,177 @@
+# Known addresses in Future Soldier DX11.exe / DX9.exe (v1.8, image base 0x400000). Tab-separated.
+# kind: func = function start, code = an instruction inside one, const = an immediate in code,
+# vtable, field = an offset in a structure (dx11 column holds "+0x.."), data = a global.
+# dx9 "?" = not ported yet (`python3 re/grfsre.py sig <dx11 va> -n 12` finds it when the code matches).
+# grfsre.py uses the name column to annotate dis/func output. Keep one row per address.
+area	name	kind	dx11	dx9	value	note
+prudp	Quazal::PRUDPStream vtable	vtable	0xd295e4	?		33 funcs; slot 1 = Dispatch
+prudp	PRUDPStream::Dispatch	func	0x59e500	0xad9500		receive dispatcher: signature check, then switch on packet type
+prudp	Dispatch: expected signature	code	0x59e515	?		ntohs(src port)<<16 | ntohl(src ip), from the sender address
+prudp	Dispatch: drop on signature mismatch	code	0x59e556	?		types 1-4 dropped without a word
+prudp	Dispatch: switch on type	code	0x59e598	?		DATA/DISCONNECT look up the connection; faulted ones are dropped; states 5/6 take only DISCONNECT
+prudp	Dispatch: CONNECT case	code	0x59e638	0xad9638		-> AcceptConnect 0x597c80
+prudp	FindEndPoint(addr, vport)	func	0x579f70	0xa88860
+prudp	Quazal::PRUDPEndPoint vtable	vtable	0xd2952c	?		28 funcs
+prudp	PRUDPEndPoint::HandlePacket	func	0x59dbd0	0xad8bd0		session check, NEED_ACK -> ACK, jump table 0x59e218
+prudp	HandlePacket: session byte check	code	0x59dc57	?		vs [ep+0xf0]; a mismatch drops the packet except CONNECT without ACK
+prudp	HandlePacket: CONNECT w/o ACK on wrong session -> Fault(0)	code	0x59dc7d	0xad8c7d		the instant cut the orbit uses on a room switch (v0_fault_connect)
+prudp	HandlePacket: send ACK for NEED_ACK	code	0x59dca2	?
+prudp	HandlePacket: DISCONNECT case	code	0x59de6c	0xad8e6c		with ACK: state 3->0 or 6->4 only
+prudp	HandlePacket: DISCONNECT without ACK	code	0x59deb8	0xad8eb8		passes up only if [ep+0xbc] (opened by the remote side) is set; outbound connections never have it
+prudp	ReleaseEndPoint	func	0x597b80	0xad1df0		returns early while the game holds a reference ([ep+0x94] >= 1)
+prudp	HandlePacket: sets opened-by-remote	code	0x59e07d	0xad907d		[ep+0xbc] = 1, only for an incoming CONNECT (slot +0x40)
+prudp	PRUDPEndPoint slot +0x40	func	0x597730	?
+prudp	AcceptConnect	func	0x597c80	0xad1ef0		-> 0x597a10 returns the existing connection
+prudp	GetOrCreateEndPoint	func	0x597a10	0xad1c80
+prudp	Quazal::ConnectionManager vtable	vtable	0xd2921c	?		the sign-in stream's acceptor
+prudp	ConnectionManager accept check	func	0x58b960	0xac0fd0		accepts when [cm+0xa8] = 1
+prudp	ConnectionManager accept callback check	func	0x588120	0xab7e40		true when [cm+0xa0] (callback) is 0
+prudp	register acceptor	func	0x5880d0	0xab7df0
+prudp	BackEndServices: open flags = 1	code	0x5655f8	0xa40cd8		bit 0 becomes [cm+0xa8]
+prudp	BackEndServices: passes open flags	code	0x566092	0xa419b2		to 0x56b410
+prudp	StreamManager open	func	0x56b410	0xa4a6a0		0x56b432 copies bit 0
+prudp	BackEndServices: creates ClientStreamManager (type 3)	code	0x566066	0xa41986
+prudp	Quazal::ClientStreamManager vtable	vtable	0xd20d90	?		forwards fault/disconnect to the request broker
+prudp	ClientStreamManager::OnFault	func	0x55b730	0xa26b90		-> ClientProtocolRequestBroker 0x5624d0
+prudp	ClientStreamManager::OnDisconnect	func	0x55b720	0xa26b80		-> ClientProtocolRequestBroker 0x562470
+prudp	ClientProtocolRequestBroker::OnFault	func	0x5624d0	?		both call 0x595fe0(ep, [ep+0x8c]); the reason is ignored
+prudp	ClientProtocolRequestBroker::OnDisconnect	func	0x562470	?
+prudp	connection lost (to the layer above)	func	0x595fe0	0xacfaf0		what both time-out and fault reach
+prudp	StreamManager ctor	func	0x56bdd0	0xa4d090		sets the sign-in stream (type 3) time-outs
+prudp	sign-in stream silence time-out	const	0x56be28	0xa4d0e8	60000	push 0xea60 -> 0x5721e0; ASI [Online] SignInSilenceMs patches the imm32 at +1
+prudp	sign-in stream keep-alive	const	0x56be4b	0xa4d10b	10000	push 0x2710 -> 0x5721b0; ASI [Online] SignInKeepAliveMs patches the imm32 at +1
+prudp	StreamSettings::SetSilenceTimeout	func	0x5721e0	0xa64500		[settings+0x30]
+prudp	StreamSettings::SetKeepAlive	func	0x5721b0	0xa644c0		[settings+0x2c]
+prudp	StreamSettings defaults (static init)	func	0xcfc4b0	0x1155d10		PseudoGlobalVariable<StreamSettings>
+prudp	default max resends	const	0xcfc516	?	20	mov [esi+0x8], 0x14
+prudp	default silence time-out	const	0xcfc51d	?	5000	mov [esi+0x10], 0x1388 (P2P streams keep this)
+prudp	default keep-alive	const	0xcfc524	?	1000	mov [esi+0xc], 0x3e8
+prudp	copy silence/keep-alive into a connection	code	0x5975c5	0xad17e5		[ep+0xb0]
+prudp	copy silence/keep-alive into a connection (2)	code	0x5975f9	0xad1819		[ep+0xb4]
+prudp	ping timer	func	0x5942b0	0xacdbc0		runs at the keep-alive interval
+prudp	PRUDPEndPoint::Tick	func	0x59e230	0xad9230		pending fault 0x59e242; silence -> Fault(2) 0x59e26c; PING after keep-alive 0x59e2da
+prudp	Fault	func	0x59b610	0xad6220		listener veto returns false (0x407ff0) -> state 4, ping cancelled
+prudp	SetPendingFault	func	0x59dba0	0xad8ba0		[ep+0xc0] = reason, applied at the next tick
+prudp	Resend	func	0x5a0700	0xadc0e0
+prudp	Resend: give-up compare	code	0x5a075f	0xadc13f	20	cmp edx, [eax+0x28] (the type's max resends); ASI [Online] MaxResends makes it cmp edx, imm8
+prudp	Resend: gives up	code	0x5a078a	0xadc16a
+prudp	Resend: pending Fault(2) when Connected	code	0x5a07ea	0xadc1ca
+prudp	resend delay	func	0x597740	0xad19b0		try n waits about n * 1.25 * (srtt + 4*rttvar)
+prudp	receive loop	code	0x59ea54	0xad9a54		a failed receive (10054 included) only drops that buffer
+prudp	overlapped result	func	0x574a70	0xa72f70
+prudp	WSAGetOverlappedResult / WSAGetLastError	func	0x573ba0	0xa711d0
+prudp	post a receive	func	0x583bf0	0xaab770
+prudp	WSARecvFrom failure stored	code	0x573880	0xa70df0
+prudp	only WSAIoctl (SIO_GET_INTERFACE_LIST)	code	0x58000f	0xa9f33f		SIO_UDP_CONNRESET is never turned off
+prudp	blocking recvfrom wrapper	func	0x575c90	0xa796f0		an error other than WSAEWOULDBLOCK -> code 2
+prudp	ep.lost-connection context	field	+0x8c			passed to 0x595fe0
+prudp	ep.refcount	field	+0x94
+prudp	ep.ping timer	field	+0xa4
+prudp	ep.silence/keep-alive copies	field	+0xb0			and +0xb4
+prudp	ep.opened by remote	field	+0xbc			set only by an incoming CONNECT
+prudp	ep.pending fault	field	+0xc0
+prudp	ep.session byte	field	+0xf0			taken from the first CONNECT/CONNECT-ACK while 0
+prudp	per-type settings.max resends	field	+0x28			per-type record = [esi+0x8] + type*0x58
+prudp	per-type settings.keep-alive	field	+0x2c
+prudp	per-type settings.silence	field	+0x30
+pb	PunkBuster server enable	func	0x4792b0	?		loads pbsv.dll at 0x479418 (ASI [PunkBuster] Disable turns the load off); docs/HISTORY.md gives DX9 0x76C070 and 0x76A73B for the PB pair
+pb	PunkBuster client enable	func	0x479880	?		loads pbcl.dll at 0x4799dd
+rmc	RMC prepare call (cdecl bool(msg, context))	func	0x56bc60	0xa4ce70		every RMC call (278 callers); ASI hooks it to give a call CallTimeoutMs when it has no deadline
+rmc	MakeDeadline(Time* out, int ms)	func	0x577ea0	0xa80b50		cdecl, returns out; ms = -1 clears
+rmc	CallContext.deadline	field	+0x68			u64; 0 = none (the game never sets one but for the tracking re-login)
+rmc	call register: CheckExpiredCalls job	code	0x59cd8e	?		every 100 ms
+rmc	CheckExpiredCalls: deadline test	code	0x595f26	?		fails the call with Core::Timeout 0x8001000b when now > deadline
+rmc	tracking re-login: MakeDeadline(40000)	const	0x5a6256	0xae5c06	40000	push 0x9c40; the pattern 68 40 9C 00 00 50 E8 finds MakeDeadline (OnlineWaits); then ASI FastTracking (TrackingWaits) makes it 10000 through 8B 7E 30 8D 44 24 10 68 ?? ?? ?? ?? 50 E8 (value at +8; DX11 0x5a624f / DX9 0xae5bff)
+rmc	TicketManager ctor: MakeDeadline(30000)	code	0x565183	?	30000	purpose not determined
+login	BackEndServices: login time-out	const	0x56558a	0xa40c6a	30000	mov [esi+0x8c], 30000; the one try per URL gets all of it (routing is never on: 0x56beb6); ASI LoginTimeoutMs patches +6
+login	JobConnectEndPoint: split of the time-out	code	0x5a4a4d	?		remaining / (URLs * 2); imul edi,ebp at 0x5a4a6a (DX9 0xae147a): don't NOP
+login	JobConnectSecureEndPoint reads +0x8c	code	0x55c800	?		inferred
+config	OnlineConfig fetch time-out (global)	data	0xe43eec	0x13c887c	30000	only reader: JobPopulateConfig ctor 0x55cda0 (pattern at 0x55cd9a / DX9 0xa2b39a, global = u32 at +8); ASI ConfigTimeoutMs writes it
+config	OnlineConfig fetch: Core::Timeout	code	0x566b80	?
+config	OnlineConfig key SandboxUrl	data	0xd202d4	?		the only key the exe looks up (initializer 0xcfb7a0)
+nat	JobGetPublicURL step	func	0x59d370	?		up to 10 tries 250 ms apart
+nat	public URL: try count	const	0x59d417	0xad8417	10	cmp eax, 0xa (byte at +2); ASI makes it 5
+nat	public URL: spacing	const	0x59d428	0xad8428	250	mov [esi+0x24], 0xfa (dword at +10); ASI makes it 200
+nat	JobWaitForProbes step	func	0x59d480	?		polls every 50 ms (0x59d5cc / DX9 0xad85cc); deadline from the caller
+nat	NET_Manager_LHHM NAT discovery retry	const	0xa64627	0x74930d	2000	background, left alone
+qos	TaskRDV2_QoS probe time-out	const	0x907ee8	0x1034f28	5000	push 2; push 5000 (value at +3); ASI QosTimeoutMs
+qos	TaskRDV2_QoSForPeers probe time-out	const	0x908710	0x10357e0	5000
+qos	GetPreferredURL probe time-out	const	0x908a41	0x1035b11	5000	a time-out is tolerated (0x9087e1)
+hermes	task time-out (off)	code	0x902540	?		setter reached only from SimpleTaskSpawner 0x9023a0
+hermes	TaskRDV2_LeaveSession	func	0x9043a0	?		also 0x904420, 0x904570; no time-out of its own; 0x8012000a counts as success
+hermes	WaitForStreamManagerTermination	func	0x563dd0	?		logout: polls every 50 ms (0x563dde / DX9 0xa3f2ce), no time-out
+lighthouse	Lighthouse settings ctor	func	0x5dafc0	0xb46740		+0x1c = 1000 (handshake resend), +0x28 = 5, +0x38 = 30000
+lighthouse	NET_Manager_LHHM	func	0xa63f80	?
+lighthouse	apply settings	func	0xa633e0	0x747650		s+0x38 = g_ms, s+0x28 = g_ms/1000, s+0x14 = 2
+lighthouse	g_ms (P2P connect + idle time-out)	data	0xee71d8	0x13b9218	10000	set by script native 0x6ca (0xb68aa0) and SES_cl_Manager_LHHM slot 7 (0xa56120): game data may change it; idle (s+0x28) raised to 25 s by the ASI's MatchIdleTimeoutMs mid-hook at 0xa633f7 / 0x747664 (15th pass), connect left alone
+lighthouse	connect time-out check	code	0x5e6575	?		GetTickCount - entry >= s+0x38
+lighthouse	idle time-out check	code	0x5ef28c	?		_time64 - conn+0xb8 >= s+0x28 (1 s resolution); +0xb8 stamped at 0x5efe03
+migration	new host waits for peers	const	0xa42799	0x775b57	10000	cmp eax, 0x2710 (value at +7); finishes at once when all return; left alone
+migration	4000 ms timer (re-pick successor?)	const	?	?	4000	pattern 2B 86 08 35 00 00 3D A0 0F 00 00 76 (3 matches); inferred
+session	upkeep every 10 s / 5 s	code	0xa58e2b	0x763dea		calls 0xa55240 / 0xa56b00 (0xa58e79 / DX9 0x763e2a); purpose not determined
+nat	punch_DetectUrls: blocking wait	func	0xa5d110	?		polls 0xa5ced0 with Sleep(100) (0xa5d34d) for up to 5000 ms (cmp at 0xa5d344), but only when OnlineConfig key punch_DetectUrls gives >= 2 URLs (lookup 0xa5d205 must return 1): the patch's OnlineConfig has no such key, so it returns at once (13th pass reading); DX9 pushes the key at 0x76ec70
+nat	JobConnectEndPoint::PrepareNATTraversal	code	0x5a409c	0xae0a0c		chosen in SelectConnectionTechnique only for a URL that 0x596b70 doesn't take as local while trying directly ([job+0x1b8] = 0), and only when the engine's state isn't 2; a step, not a technique (the second technique is TryConnectViaRouting 0x5a45e0); the step itself 0x5a35b0
+nat	OSDK NATTraversalEngine	code	0x59a175	?		OnlineCore Transport NAT traversal; the server sees NatTraversalProtocol.RequestProbeInitiationExt and probes the 10.78.x.y and 127.0.0.1 URLs twice each
+nat	Lighthouse punch config names	data	0xd8895c	?		"punchclient", "punchdetect", "punchtraversal", "punchserver" (set up at 0xcfec60, 0xcfec80, 0xcfeca0)
+prudp	resend delay: growth and factor	code	0x5977d3	0xad1a43		delay = (srtt + 4 rttvar) x n x factor; n is 1 when [rec+0x4f] = 0; factor = float [rec+0x38] while n < [rec+0x40], else [rec+0x3c]; no cap
+misc	once-init spin lock: Sleep(1000)	code	0x544704	0xa181df	1000	sleeps 1 s whenever another thread holds the init; rare
+hermes	thread join: Sleep(1)	code	0x8c1f90	0xfcd8e0	1	in the join at 0x8c1f60 (GetExitCodeThread until not STILL_ACTIVE); not the Hermes task loop as first noted. The exe never calls timeBeginPeriod (binkw32 does while a video plays): each Sleep(1) lasts a 15.6 ms tick unless the process raised it (ASI [Online] HighResolutionTimer, 13th pass)
+prudp	resend delay: wait stored (ASI hook)	code	0x5978a0	0xad1b10		ebp = the wait (ms), edi = the packet; ASI [Online] ResendCapMs mid-hooks here (13th pass); pattern 8B 4C 24 10 89 29 8B 4E 04 57 83 C1 14 E8
+prudp	packet send count	field	+0xdc			u16 on a packet; counts every send, the first included; Resend gives up when it has reached the max resends
+prudp	RTT estimator update	func	0x5724a0	0xa64c10		Jacobson: [ep+0xc4] = 8 x srtt, [ep+0xc8] = 4 x rttvar, [ep+0xcc] = last sample; resend base = srtt + 4 rttvar; pattern 8B 01 56 8B 74 24 08 57 8B F8 C1 EF 03 8B D6 2B D7 8D 04 10 89 01
+prudp	RTT sample from an ACK: at least 30 ms	code	0x59b771	0xad6381	15	a sample of 15 ms or less counts as 30, any other gets 15 added; only packets sent once (Karn); pattern 83 F9 0F 76 0C 83 C1 0F 83 D0 00 89 44 24 14 EB 0D B9 1E 00 00 00
+prudp	resend factor (float)	data	0xd28c7c	?	1.25	read by the defaults (0xcfc4d3) into per-type +0x38, used while the send count < +0x40 (50), then +0x3c = 1.0; +0x44 = 250 (srtt to start, ms); +0x4f = 1 (the wait grows with the send count)
+prudp	PRUDP thread loop	func	0x59ecb0	0xad9cb0		waits for socket events (time-out below), then receive, timers (resends, pings, call expiry), sends; Sleep(50) with no socket; pattern 51 80 3D ?? ?? ?? ?? 00 56 8B F1 74 19 8B 86 C0 08 00 00 8D 4C 24 04 51 B9
+prudp	PRUDP thread wait time-out	data	0xe4c63c	0x13d13ec	10	ms; read at 0x59ed0a / DX9 0xad9d0a (pattern A1 ?? ?? ?? ?? 50 8D 8E DC 07 00 00 32 DB E8, global = u32 at +1); lasts a 15.6 ms tick unless the timer is raised (ASI HighResolutionTimer)
+config	OnlineConfig lookup (key -> values)	func	0x55fbb0	0xa35850		thiscall(String* key, vector* out): 1 found, 2 config not loaded, 3 no such key; used for SandboxUrl, PassportKillSwitch, TrackingSandboxURL, punch_DetectUrls; pattern 83 EC 10 80 79 04 00 75 0B B8 02 00 00 00 83 C4 10 C2 08 00
+nat	punch_DetectUrls: key looked up	code	0xa5d1db	0x76ec70		push of the key name; the wait (0xa5d110) needs the lookup to return 1 with >= 2 URLs
+nat	Quazal::NATTraversalEngine vtable	vtable	0xd29708	?		5 funcs; slot 1 0x590130 (a URL list), slot 2 0x5a27e0 (one URL)
+nat	NATTraversalEngine: traverse URLs (slot 1)	func	0x590130	0xac8a90		false (nothing to wait for) when the engine has no NAT relay ([+0x84]) or no URL needed probing; pattern 51 80 3D ?? ?? ?? ?? 00 56 57 8B F9 89 7C 24 08 74 10 B9
+nat	NATTraversalEngine: traverse URL (slot 2)	func	0x5a27e0	0xadee20		probes only a URL with RVCID (a peer's): check at 0x5a286f / DX9 0xadeeaf, pattern 8B 74 24 0C 6A 00 68 ?? ?? ?? ?? 8B CE E8 ?? ?? ?? ?? 85 C0 74 D5 6A 01; sign-in URLs have no RVCID
+nat	start probing a URL (URLProbe list)	func	0x5a1700	0xadd930		reuses a probe of the same URL, else adds a Quazal::URLProbe; pattern 81 EC A8 00 00 00 80 3D ?? ?? ?? ?? 00 55 56 57 8B E9 74 10 B9
+nat	URL key RVCID (String global)	data	0xfb89e4	?		set up at 0xcfc490 ("RVCID")
+nat	PrepareNATTraversal step	func	0x5a35b0	0xadfe70		if the engine started probes, waits for them up to the global below in GetPreferredURL (0x5a24b0), else goes on to ResolveCurrentURL; pattern 83 EC 10 53 55 8B E9 8B 85 F0 01 00 00 8B 18 56 8B B5 DC 01 00 00 57 C7 44 24 10
+nat	PrepareNATTraversal: probe wait	data	0xe4c648	0x13d13f8	5000	ms; read at 0x5a37fa / DX9 0xae00ba (pattern 8B 35 ?? ?? ?? ?? 8D 54 24 14 52 E8 ?? ?? ?? ?? 83 C4 08 8B C6 85 F6 7D 11, global = u32 at +2)
+nat	JobWaitForProbes: the first answer ends it	code	0x59d508	0xad8508		best probe index != -1 -> the call succeeds at the next 50 ms poll; pattern E8 ?? ?? ?? ?? 83 78 04 FF 74 4B 6A 01 83 EC 0C
+qos	ProbeURLs(context, urls, ms, tries)	func	0x599b30	0xad4680		thiscall on core+0x68; the Hermes QoS and GetPreferredURL tasks pass 5000 ms (ASI QosTimeoutMs) and 2 tries; with a peer's URLs it also asks the server for RequestProbeInitiationExt; pattern 53 55 8B 6C 24 10 56 57 8B 7D 14 8B 37 8B D9 90 3B F7
+login	JobConnectEndPoint ctor	func	0x5a4810	0xae1220		techniques: TryDirectConnect if its ConnectionManager ([job+0x84]) +0xd4, TryConnectViaRouting if +0xd5 (never: 0x56beb6); each try gets (deadline - now) / (URLs [+0x1d4] x techniques [+0xb8]), worked out once (0x5a4a75 / 0xae1485); pattern 83 EC 10 53 55 56 57 8B F1 8B 4C 24 24 8D 44 24 24 50 51
+login	JobConnectEndPoint::TryDirectConnect	func	0x5a44d0	0xae0ee0		[job+0x1b8] = 0; pattern 83 EC 10 53 55 56 8B F1 57 8D 86 BC 01 00 00 8D BE DC 01 00 00 3B F8 74 2F (first of 2 matches)
+login	JobConnectEndPoint::TryConnectViaRouting	func	0x5a45e0	0xae0ff0		the second technique: the same URLs with [job+0x1b8] = 1 (no NAT traversal); never runs, the only ConnectionManager has routing off (0x56beb6) (second of 2 matches of the pattern above)
+login	URL taken as local (no NAT traversal)	func	0x596b70	0xad0920		true for an address the transport takes as local, or while trying via routing; pattern 81 EC 80 00 00 00 80 3D ?? ?? ?? ?? 00 53 8B D9 74 10 B9 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8B 00 85 C0 75 07
+tracking	JobTrackingMonitor tick	func	0x5a8190	0xaea8b0		no tracking URL yet: next tick 2 x the last (from 250 ms, kept under [+0x12c] = 60 s, so up to 32 s); after starting a login [+0x128]; a login that didn't start waits [+0x12c]; pattern 56 8B F1 E8 ?? ?? ?? ?? 84 C0 75 15 8B 46 38 8B 48 40 03 C9 3B 8E 2C 01 00 00 7D 31
+tracking	tracking URL: TrackingSandboxURL, else SandboxUrl	func	0x5a7f70	0xaea4a0		false while OnlineConfig isn't loaded; pattern 81 EC A0 00 00 00 53 57 8B F9 8D 5F 18 8B CB E8 ?? ?? ?? ?? 85 C0 76 12 66 83 7F 28 00
+tracking	tracking login	func	0x5a6240	0xae5bf0		the anonymous principal 4369 (0x1111) on its own connections; nothing in the account sign-in waits on it; pattern 83 EC 10 56 8B F1 8B 4E 30 57 E8 ?? ?? ?? ?? 8B 7E 30 8D 44 24 10 68 40 9C 00 00 50
+hermes	wait-for-task loop: Sleep(1)	func	0x8b5330	0xfaede0		pumps (0x8ab800, 0x8ab6e0), then Sleep(1), until the task ends; pattern 55 8B EC 51 89 4D FC 83 7D 08 00 74 4B 8B 4D 08 E8 ?? ?? ?? ?? 0F B6 C0 85 C0
+hermes	thread join	func	0x8c1f60	0xfcd8b0		pattern 55 8B EC 83 EC 08 8D 45 FC 50 8B 4D 08 51 FF 15 ?? ?? ?? ?? F7 D8 1B C0
+hermes	TaskComposite_RetrieveFriendList::opRunning	code	0x8cc270	?		friends (RDV), then UbiFriends.GetRelationshipsList, then GetBlacklist (FriendsProtocol.GetDetailedList), each started from the next opRunning; no timer of its own
+# unlocks rows: AICLASS_PC_F.dll (the same DLL under both exes; image base 0x10000000, relocated at run time), so both columns hold its RVA. value = stock bytes -> patched bytes (unlocks.cpp).
+unlocks	campaign unlock lists singleton	data	AICLASS+0x771000	AICLASS+0x771000		vtable 0x63ec40, 0x178 bytes; lists (capacity, count, data): weapon IDs +0x18, items +0x28, attachment types +0x38, paint bytes +0x48; per-Ghost loadouts +0x60 + 0x28*i; +0x59 set in campaign
+unlocks	campaign unlock lists builder	func	AICLASS+0x3e9e0	AICLASS+0x3e9e0		clears and refills the lists: defaults (weapons 0x7288c4, items 0x728aa8, attachments 0x728ab0, paints 0x728b10), st_UnlockedObjectByCompletingMissionInfo of finished missions (profile byte +0x4b3+mission), st_AvailableChallengeInfo rewards of beaten challenges, special rewards, owned offers (0x3f280)
+unlocks	Campaign Gunsmith vtable	vtable	AICLASS+0x6c9940	AICLASS+0x6c9940		48 slots; the MP Gunsmith vtable 0x6c9728 (46 slots) has the same layout: 18 weapon carousel, 22 item lock state, 23 equip weapon, 28 current weapon unlocked, 37 attachment HiddenWhenLocked flag
+unlocks	IsCampaignWeaponUnlocked(eax = weapon param ID)	func	AICLASS+0x405880	AICLASS+0x405880		looks the param up (pEngine+0x1c, type [0x7711ac]), then searches singleton+0x1c/+0x20 for its ID [param+8]; al = 1 if found. Asked by campaign slot 23 (equip, 0x404e90) and slot 28 (0x4058d0, 'locked'/'unlocked' title, select)
+unlocks	IsCampaignWeaponUnlocked: list search	code	AICLASS+0x4058a5	AICLASS+0x4058a5	8B 70 08 8B 4A 1C -> EB 1D 90 8B 4A 1C	UnlockAllCampaignGear: jmp 0x4058c4 (mov al, 1) once the param exists; a missing param or singleton still returns 0
+unlocks	Campaign Gunsmith item lock state (slot 22)	func	AICLASS+0x404d40	AICLASS+0x404d40		paint slot (item+0 == current weapon param +0xa8): paint list vs item+0x80; else attachment list vs item+0x28 (type). Sets item+0x85/+0x86 (unlocked), +0x84 = !+0x85 (lock badge, hides HiddenWhenLocked ones). MP counterpart 0x402f10
+unlocks	slot 22: attachment unlocked flags start value	code	AICLASS+0x404d92	AICLASS+0x404d92	C6 86 85 00 00 00 00 C6 86 86 00 00 00 00 -> C6 86 85 00 00 00 01 C6 86 86 00 00 00 01	UnlockAllCampaignGear; the Gunsmith's click handler (0x4114c5) equips an item when +0x86 is set and reports it locked when +0x85 is 0
+unlocks	slot 22: paint unlocked flags start value	code	AICLASS+0x404d60	AICLASS+0x404d60	C6 86 85 00 00 00 00 C6 86 86 00 00 00 00 -> C6 86 85 00 00 00 01 C6 86 86 00 00 00 01	UnlockAllCampaignGear; paint byte list +0x4c/+0x50 vs item+0x80. With no lock badge, paints flagged HiddenWhenLockedInCampaign (paint +0x25, slot 38) are listed too, and the campaign Gunsmith skips the Ghost/Bodark paint filter (paint +0x4/+0x5) that MP applies (0x40d61d: only while [0x770ff4] is null)
+unlocks	Campaign Gunsmith weapon carousel builder	func	AICLASS+0x2e270	AICLASS+0x2e270		candidates from the campaign roster 0x7288d0 (7 categories x 16 weapon IDs, 0xff = none), only those with a weapon param; its own inline search of singleton+0x20 (bl); skips locked ones with HiddenWhenLockedInCampaign (param +0x3d). Called only by campaign slot 18 (0x404c00)
+unlocks	carousel builder: inline unlock search result	code	AICLASS+0x2e420	AICLASS+0x2e420	32 DB 85 C9 7E 24 -> B3 01 85 C9 7E 24	UnlockAllCampaignGear and ShowHiddenCampaignWeapons (both needed): bl (found) starts at 1, so weapons hidden while locked are listed too
+login	ConnectionManager ctor	func	0x599850	0xad43a0		Quazal::ConnectionManager (vtable 0xd2921c / 0x1229378): arg 3 -> +0xd4 (TryDirectConnect on), arg 4 -> +0xd5 (TryConnectViaRouting on), arg 2 -> +0xd8; +0x20 router sockaddr_in (IPv4 at +0x24, 0 = none); pattern 51 53 55 56 57 8D 44 24 10 8B F1 68
+login	StreamManager builds the only ConnectionManager: routing off	code	0x56beb6	0xa4d176		push 0; push 1; push 2; push esi -> 0x599850: so JobConnectEndPoint has one technique and one URL's try gets the whole remaining login budget; TryConnectViaRouting never runs; pattern 6A 00 6A 01 6A 02 56 8B C8 E8
+login	JobConnectEndPoint +0x90: a try's time-out	field	+0x90				(deadline [+0x88] - now) / (URLs [+0x1d4] x techniques [+0xb8]), worked out once in the ctor (0x5a4a75 / 0xae1485); +0x88 isn't read after
+login	JobConnectEndPoint::ResolveCurrentURL	func	0x5a1630	0xadd860		[job+0x1a0] = MakeDeadline([job+0x90]); pattern 83 EC 10 53 55 56 8B F1 8B 86 90 00 00 00 57 50 8D 44 24 14 50
+login	JobConnectEndPoint::TryCurrentURL	func	0x59f2e0	0xadab20		endpoint for the URL at node [job+0x200] (StationURL at node+8), then its Connect (vtable +0x5c) with [job+0x90] ms; pattern 83 EC 18 56 8B F1 8B 86 FC 01 00 00 57 8B 3D ?? ?? ?? ?? 85 C0 75 0C
+login	TryCurrentURL: a try's time-out loaded	code	0x59f3c0	0xadac00		mov eax, [esi+0x90] (esi = job), pushed as Connect's ms; ASI LoopbackConnectMs mid-hook at +6 (0x59f3c6 / 0xadac06) caps eax for a 127.x URL; pattern 8B 86 90 00 00 00 8B 4E 74 50
+login	JobConnectEndPoint::SelectConnectionTechnique	func	0x599e30	0xad4980		pops the next technique (list +0xa0, count +0xb8); none left -> ConnectionFailed 0x596ca0 / 0xad0a50 (0x80050002); pattern 83 EC 10 53 55 56 8B F1 83 BE B8 00 00 00 00 57 75 44
+prudp	PRUDPEndPoint::Connect	func	0x59b3f0	0xad6000		vtable +0x5c (result*, ?, ?, callback, context, ms), ms -1 = 10,000,000; stamps now + ms on the CONNECT (0x578830 on packet+0xc0); Resend gives up at the first resend after it (0x578890 at 0x5a0774)
+login	StationURL lazy parse	func	0x590920	0xac96d0		readers call it when [url+0x78] = 0; [url+0] -> sockaddr_in (family 2, port +2, IPv4 +4, network order); [url+0x74] text, [url+0x79] text valid; inet_addr, else gethostbyname (0x570e10); pattern 51 56 8B F1 8B 06 C6 46 78 01 33 C9 89 08 89 48 04 89 48 08 89 48 0C 57 B9 02 00 00 00
+tracking	Quazal::Tracking ctor	func	0x5a8290	0xaeaa10		vtable 0xd2a634; [+0x128] = 250, [+0x12c] = 60000; [+0x38] = its JobTrackingMonitor (period at +0x40); pattern 83 EC 08 53 56 8B F1 8D 4E 08 C7 06 ?? ?? ?? ?? E8 ?? ?? ?? ?? 33 DB
+tracking	tracking poll period	const	0x5a83af	0xaeab2f	250	mov [esi+0x128], 0xfa (value at +6): first period (0x5a8526) and poll while a login runs (0x5a81bf); left alone
+tracking	tracking wait after a failed login	const	0x5a83b9	0xaeab39	60000	mov [esi+0x12c], 0xea60 (value at +6); read by the no-URL cap 0x5a81a4, a login that didn't start 0x5a81d4, a failed one 0x5a59ee (DX9 0xaea8c4, 0xaea8f4, 0xae414e); ASI FastTracking: 10000; pattern C7 86 2C 01 00 00 60 EA 00 00
+tracking	tick: no-URL back-off cap	code	0x5a81a4	0xaea8c4		cmp ecx, [esi+0x12c] then jge: doubles while 2 x period < 60000 (250 ms ... 32 s); ASI FastTracking writes 81 F9 D0 07 00 00 (cmp ecx, 2000): stops at 1 s; pattern 8B 46 38 8B 48 40 03 C9 3B 8E 2C 01 00 00 7D (cmp at +8)
+tracking	tracking login result	func	0x5a59d0	0xae4130		call state 2 -> signed in ([+0x10] = 3); 3, 4 or other -> back to the tick with period [+0x12c] (0x5a59eb / 0xae414b); pattern 8B 41 30 8B 40 0C 48 83 F8 03 77 0F FF 24 85
+tracking	Tracking state dispatcher	func	0x5a9920	0xaeca40		on [+0x10]: 1 tick 0x5a8190, 2 login result 0x5a59d0; reached from JobTrackingMonitor vtable slot 4 (0x5a9990, ecx = [job+0x48]); pattern 8B 41 10 39 41 14 74 03 89 41 14 48 83 F8 07 77 2F FF 24 85
+dlc	BIG_cl_DLCEnumerator slot 1: lists DLC\*	func	0xc6ec60	0x43c880		FindFirstFileA on DLC\*, every folder but . and .. becomes an entry; opens <folder>\dlc.ini (0xc6eea8), missing = empty ini; vtable 0xda51b4
+dlc	DLC scan: folder test	code	0xc6ed53	0x43c980		test byte [esp+0x3c], 0x10 (WIN32_FIND_DATAA attributes; DX9 +0x34) then je next; ASI IncompleteDlcGuard mid-hook clears the bit for a folder without a usable <name>.big; pattern F6 44 24 ?? 10 0F 84 ?? ?? ?? ?? B9 ?? ?? ?? ?? 8D 44 24 ?? 8A 10 3A 11 (cFileName disp at +19 = disp at +3 plus 0x2c)
+dlc	DLC scan: opens DLC\<name>\<name>.big unchecked	func	0xc2ac50	0x415260		BIG::File ctor sets header (file+8) 0; Open (0xc1b940) fails with error 4 on a missing or <= 0x100-byte file and returns early (0xc1ba14); then mov ecx,[esp+0x14]; mov eax,[ecx+0xc] reads 0xc (0xc2acba / 0xc2acbe; DX9 0x4152d7 / 0x4152db, header at [esp+0x18]): the incomplete-DLC crash; pattern 8B ?? 24 ?? 8B ?? 0C 6A 00 68 80 00 00 00
+dlc	BIG_PackageList::EnumeratePackages thread	func	0xc26470	?		-> 0xc25e40; started by AICLASS through engine slot +0x2d28 (0xb631a0); archive name from the folder name, not Bigfile= (0xc25f80-0xc2600b); only LanguagePath is read from dlc.ini (0xc17890)
+dlc	crash handler: "Yeti / Fatal error. Generate minidump?"	func	0xc2c5f0	?		installed at 0xc2d5fc unless a debugger is attached; MessageBoxA at 0xc2c9b8

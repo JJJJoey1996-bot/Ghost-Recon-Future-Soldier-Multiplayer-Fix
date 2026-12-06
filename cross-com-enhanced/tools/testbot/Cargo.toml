@@ -1,0 +1,18 @@
+[package]
+name = "crosscom-testbot"
+version = "0.1.0"
+edition = "2021"
+description = "Signs in to a Cross-Com server the way the game does, to test it without the game"
+
+[dependencies]
+crosscom-identity = { path = "../../identity" }
+eyre = { workspace = true }
+log = { workspace = true }
+# The client's side of reaching players (--reach).
+crosscom-client-net = { path = "../../client/net" }
+grfs_protocols = { path = "../../server/grfs_protocols" }
+md-5 = { workspace = true }
+quazal = { path = "../../quazal" }
+rand = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }

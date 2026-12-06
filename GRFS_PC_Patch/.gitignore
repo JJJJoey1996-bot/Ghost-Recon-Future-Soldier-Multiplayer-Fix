@@ -1,0 +1,35 @@
+# Build outputs & object files
+build/
+build_x86/
+build_x64/
+src/futuresoldierfix/external/
+target/
+dist/
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.log
+
+# Compiled binaries & ASI/DLL/EXE payloads (staged at package time)
+*.exe
+*.dll
+*.asi
+
+# Game assets, DLC packages, localization databases & saves (never commit copyrighted assets)
+*.big
+*.d02
+*.d03
+*.inf
+*.sav
+*.zip
+
+# Editor / OS clutter
+.vs/
+.vscode/
+Thumbs.db
+.DS_Store
+
+# Reverse-engineering dumps (disassembly, strings, RTTI maps): big and regenerable with re/grfsre.py build
+re/out/

@@ -1,0 +1,39 @@
+# Cross-Com client settings. Save as crosscom.toml in the game's folder, next to
+# "Future Soldier DX11.exe". The launcher writes this file for you.
+
+# The Cross-Com server to play on: a host name or an address.
+server = "127.0.0.1"
+
+# The account to sign in with (each at most 79 characters).
+username = "your-name"
+password = "your-password"
+cd_key = "your-cd-key"
+
+# error, warn, info (the default), debug or trace. The log is crosscom.log, next to this file.
+log_level = "info"
+
+# Skip the three splash videos the game plays as it starts (true or false).
+skip_intro_videos = false
+
+# The in-game overlay: the server's status, its news and your account, over the game
+# (true or false).
+overlay = true
+
+# The key that opens and closes the overlay: F1 to F12.
+overlay_key = "F5"
+
+# Send each game's log to the server after it, to help fix problems (true or false). Your
+# Windows user name and password are taken out first. Each game's log is kept in the logs
+# folder next to this file either way.
+send_logs = true
+
+# Ask the router to forward the game's peer-to-peer port (UDP 2346) to this PC while the game
+# runs (UPnP, PCP or NAT-PMP), so other players reach it directly, and tell the server about it
+# (true or false).
+port_forwarding = true
+
+# The address the game gives other players for itself, when this PC has several network adapters
+# (a VPN for LAN play, such as Radmin VPN or Hamachi, beside your network's). Left out, the game
+# gives the address of the adapter that reaches the server, which is what you want unless your
+# matches go over that VPN.
+# peer_address = "192.168.1.20"

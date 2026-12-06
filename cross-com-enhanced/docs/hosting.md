@@ -1,0 +1,661 @@
+# Hosting a Cross-Com server
+
+The server is one program with three ports. Run it on a machine your players can reach: a Linux
+PC at home with the ports forwarded, a cheap VPS, a Windows PC, or a machine on the LAN or VPN
+you play over.
+
+**The quickest way is the launcher's Host screen** (0.1.3 and later): it runs the server built
+into it on your PC while the launcher is open, asks your router to forward its ports, checks it
+from outside and gives your friends a join code. The
+[wiki](https://github.com/JDevWebb/cross-com-enhanced/wiki/Hosting-from-the-Launcher) has it
+step by step. This page is for running the server on its own.
+
+| Port | Protocol | What for |
+|---|---|---|
+| 80 | TCP | The online config the game asks for first (on port 80, or the port a [join code](#https-of-its-own-join-codes) names); the API; and the server's own HTTPS, when it has it there |
+| 443 | TCP | [HTTPS with Caddy](#https-with-caddy) for a server by domain: the launcher's and the client's API calls (sign-in, sign-up, logs, router reports, the overlay's reads) |
+| 21030 | UDP | Sign-in |
+| 21031 | UDP | Everything else: profiles, matchmaking, friends |
+| 21032-21047 | UDP | [The relay](#the-relay): matches between players whose games can't reach each other |
+
+Matches themselves are hosted by a player's game, peer to peer; the server only introduces the
+players, and has their games punch through their routers. The client asks each player's router
+to forward the game's port too, when it can (see [Connection records](#connection-records)).
+Players whose games can't reach each other play through [the relay](#the-relay) instead.
+
+Players must reach the server at its own address, not through a NAT that changes where their
+packets seem to come from: the server tells players each other's addresses as it sees them.
+Docker Desktop on macOS and Windows does that rewriting, so host on Linux (or on a VM's bridged
+network), or run the [Windows build](#on-windows) on Windows, for games between different PCs.
+
+## With Docker (recommended)
+
+You need Docker with the compose plugin. In a copy of this repository, write the settings to
+`docker/.env` (compose reads it for every command; it isn't committed):
+
+```sh
+cat > docker/.env <<END
+CROSSCOM_PUBLIC_ADDRESS=203.0.113.10
+CROSSCOM_SIGNUP=true
+CROSSCOM_SIGNUP_CODE=$(openssl rand -base64 12)
+END
+docker compose -f docker/compose.yaml up -d
+```
+
+`CROSSCOM_PUBLIC_ADDRESS` is the address players connect to: the machine's public IP, or its
+address on your LAN or VPN. A host name works too; the server looks it up as it starts.
+
+The database and the optional settings file live in the `data` volume. The server runs as its own
+user on a read-only image, with no capabilities; compose lets that user bind port 80.
+
+Logs: `docker compose -f docker/compose.yaml logs -f`.
+
+### Settings
+
+In `docker/.env` (or the environment):
+
+| Variable | Default | |
+|---|---|---|
+| `CROSSCOM_PUBLIC_ADDRESS` | (required) | The address players connect to |
+| `CROSSCOM_SIGNUP` | `false` | `true` lets players make their own accounts |
+| `CROSSCOM_SIGNUP_CODE` | (none) | A code players must give to sign up: at least 12 random characters |
+| `CROSSCOM_LOG_LEVEL` | `info` | `error`, `warning`, `info`, `debug` or `trace` |
+| `CROSSCOM_DOMAIN` | (none) | The server's domain, for [HTTPS](#https-with-caddy) (`compose.https.yaml` only) |
+| `CROSSCOM_TRUSTED_PROXIES` | (none) | Reverse proxies in front of port 80, by address or network, separated by commas (`compose.https.yaml` sets it) |
+| `CROSSCOM_ACCEPT_LOGS` | `true` | `false` turns [players' logs](#players-logs) off |
+| `CROSSCOM_LOGS_MAX_MB` | `2048` | The most players' logs may take in all, in MiB; past it the oldest go |
+| `CROSSCOM_LOGS_KEEP_DAYS` | `30` | Days players' logs are kept |
+| `CROSSCOM_MIN_CLIENT_VERSION` | the server's release | The oldest Cross-Com release whose launcher and game client [may sign in](#older-clients), or `off` |
+| `CROSSCOM_RELAY_PORTS` | the 16 after the secure port | UDP ports [the relay](#the-relay) uses (`21032-21047`), one per player it carries at once, or `off` |
+| `CROSSCOM_RELAY_ALL` | `false` | `true` puts every player's matches through [the relay](#the-relay) |
+
+Everything else can go in `crosscom-server.toml` in the volume (see below); the environment wins
+over the file.
+
+## HTTPS with Caddy
+
+The launcher and the client DLL use the server's API over HTTPS: players signing in and making
+accounts (which hands back the game token the game signs in with), players' logs, the client's
+router reports, and the overlay's reads. They fall back to plain HTTP only for a server set up by
+a private IP address (`10.x`, `172.16-31.x`, `192.168.x`, `100.64-127.x` as Tailscale uses,
+`fc00::/7`, link-local, or this machine) where nothing answers on port 443 at all. A server set up by name or by a public address is only spoken to over HTTPS,
+whatever its name points at, and so is one whose HTTPS answers but fails (a certificate that
+isn't valid): they refuse and say the server needs HTTPS. So a server on the internet needs
+HTTPS (a domain and Caddy, below), and a LAN or VPN server without a domain is set up in the
+launcher by its IP address.
+
+`docker/compose.https.yaml` puts [Caddy](https://caddyserver.com) in front of the server's port
+80. Caddy gets a certificate from Let's Encrypt and renews it by itself. You need:
+
+- a domain (or a subdomain; a free dynamic DNS name works) with a DNS `A` record pointing at the
+  machine's public IP;
+- TCP ports 80 and 443 open or forwarded to the machine, as well as UDP 21030 to 21047 (the
+  last 16 are [the relay's](#the-relay));
+- Docker Compose 2.24.4 or later.
+
+Add the domain to `docker/.env` and start both files together:
+
+```sh
+echo CROSSCOM_DOMAIN=play.example.org >> docker/.env
+docker compose -f docker/compose.yaml -f docker/compose.https.yaml up -d
+```
+
+Use the same two `-f` files for every other compose command (`logs`, `exec`, `down`). Players set
+up the launcher with the domain: its certificate is for that name.
+
+What stays on plain HTTP, on port 80, and why:
+
+- `GET /OnlineConfigService.svc/GetOnlineConfig`: the game asks for it there and can't use HTTPS.
+- `GET /api/...` (the server's info, news and other read-only answers), for websites and tools
+  that read them; Cross-Com's own launcher and overlay read them over HTTPS. None carries
+  anything secret.
+
+Everything else on port 80, notably `POST /accounts`, `POST /api/key-login`, `POST /api/logs` and the
+router reports (`POST /api/forward`, `/api/reach`), is redirected to
+`https://` the domain. Certificates' challenges are answered on port 80 too. The UDP ports aren't
+proxied; the game's own sign-in goes there as before.
+
+Caddy's address on the compose network is fixed (`172.31.80.10`), and the server trusts it alone
+(`CROSSCOM_TRUSTED_PROXIES`): from it, the server counts each request as coming from the rightmost
+`X-Forwarded-For` address, so the sign-in and sign-up limits count each player rather than Caddy,
+and it refuses sign-ins and sign-ups unless `X-Forwarded-Proto` says HTTPS. From any other address those
+headers are ignored. If `172.31.80.0/24` is already used on the machine, change the subnet,
+Caddy's address and `CROSSCOM_TRUSTED_PROXIES` in `compose.https.yaml` together.
+
+**IPv6.** The compose network has no IPv6, so when a player reaches ports 80 or 443 over IPv6,
+Docker passes the connection on to Caddy from the network's gateway (`172.31.80.1`), and Caddy
+can only name that: every IPv6 player looks like one client, sharing its limits, and the
+launcher's connection test can't tell where to send its packet (the server refuses it rather
+than send it to the gateway). Either publish Caddy's ports for IPv4 only (`"0.0.0.0:80:80/tcp"`,
+`"0.0.0.0:443:443/tcp"`, `"0.0.0.0:443:443/udp"` in `compose.https.yaml`; give the domain no
+`AAAA` record), or give the `https` network IPv6 (`enable_ipv6: true` and an IPv6 subnet under
+its `ipam`), so Caddy sees players' own addresses.
+
+Caddy runs from the official image, pinned by digest, on a read-only filesystem with only the
+capability to bind ports 80 and 443. Its certificates live in the `caddy_data` volume; keep it,
+or Let's Encrypt's rate limits may bite after a few rebuilds.
+
+Without a domain (a server only on a LAN or VPN), leave `compose.https.yaml` out: the server
+answers everything on port 80 as before.
+
+With a reverse proxy of your own instead, have it set `X-Forwarded-For` (appending the client's
+address on the right) and `X-Forwarded-Proto`, keep the plain-HTTP paths above on port 80 (with
+bodies of 4 MiB allowed on `POST /api/logs`), and name it in `trusted_proxies`.
+
+### Sharing a machine with another game's server
+
+One machine can host this server and another game's server built the same way, such as
+[5th Echelon Enhanced](https://github.com/JDevWebb/5th-echelon-enhanced) for Splinter Cell:
+Blacklist. Their game ports differ (UDP 21030 and 21031 here, 21126 to 21128 there); what they
+share is TCP 80 and 443, where both games ask for their online config, at the same path. One
+Caddy holds both ports and tells the games apart: Future Soldier's request carries its own config
+ID (`23ad683803a0457cabce83f905811dbc`), so it comes here and every other goes to the other
+server. Launchers, overlays and tools ask by domain, one per server.
+
+You need:
+
+- two domains (or subdomains) pointing at the machine: one for each server;
+- the other server's HTTP side (its online config and API) moved off port 80, to port 8080 on
+  this machine by default, and set to trust Caddy (`172.31.80.10`, or the `172.31.80.0/24`
+  network) for `X-Forwarded-For`. In 5th Echelon Enhanced that's `[public] proxies`, and
+  `require_tls_for_credentials` keeps its passwords on HTTPS. Don't run its own Caddy as well;
+- in `docker/.env`: `CROSSCOM_DOMAIN`, `OTHER_DOMAIN` (the other server's domain) and, if it
+  isn't on port 8080 of this machine, `OTHER_UPSTREAM` (`host:port`, as Caddy reaches it).
+
+Then start this server with all three files:
+
+```sh
+docker compose -f docker/compose.yaml -f docker/compose.https.yaml -f docker/compose.shared.yaml up -d
+```
+
+Players of this game set the server up by its domain, not the machine's address: the game finds
+its online config either way, but the launcher and the overlay ask by name, and an address alone
+would reach the other server's API (the launcher and the overlay say so when it does). Caddy's
+rules are in `docker/Caddyfile.shared`.
+
+## Without Docker
+
+Build with the pinned toolchain (`rustup` picks it from `rust-toolchain.toml`):
+
+```sh
+cargo build --release -p crosscom-server
+```
+
+Then write `crosscom-server.toml` next to where you run it:
+
+```toml
+public_address = "203.0.113.10"
+database = "crosscom.db"
+log_level = "info"
+# signup = true
+# signup_code = "at least 12 random characters"
+# trusted_proxies = ["127.0.0.1"]   # a reverse proxy on this machine, giving HTTPS
+# accept_logs = true                 # players' logs (see below)
+# logs_dir = "logs"
+# logs_max_mb = 2048
+# logs_keep_days = 30
+# min_client_version = "0.1.4"       # older launchers and clients refused (see below); "off" for any
+# relay_ports = "21032-21047"        # the relay (see below); "off" for none
+# relay_all = false                  # every player's matches through the relay
+```
+
+and run `target/release/crosscom-server --config crosscom-server.toml`. Port 80 needs root or, on
+Linux, `sudo setcap cap_net_bind_service=+ep target/release/crosscom-server`.
+
+## On Windows
+
+Each release has `crosscom-server-windows-x86_64.exe` (0.1.3 and later): the same server, one
+file, nothing to install. Put it in a folder of its own with `crosscom-server.toml` beside it, let
+it through Windows Firewall (`New-NetFirewallRule -DisplayName "Cross-Com server" -Direction
+Inbound -Program "C:\CrossCom\crosscom-server-windows-x86_64.exe" -Action Allow -Profile Any`,
+as administrator) and run it from that folder. Port 80 needs no administrator on Windows, but
+Windows' own web server (HTTP.sys: IIS and the like) may hold it. Task Scheduler runs it at startup;
+the [wiki](https://github.com/JDevWebb/cross-com-enhanced/wiki/Windows-Dedicated-Server) has it
+step by step.
+
+## HTTPS of its own (join codes)
+
+A server without a domain can still have HTTPS: with `https_port` set (`CROSSCOM_HTTPS_PORT`), it
+makes a certificate of its own the first time it starts (`https-certificate.der` and its key
+`https-key.der`, beside the database) and serves HTTPS on that port. With `https_port` the same as
+`http_port`, both are on one port: a connection starting with TLS's handshake (its first byte,
+`0x16`) is HTTPS, any other plain HTTP. One port is all a router has to forward then, whatever
+number it gives it outside.
+
+No certificate authority vouches for it, so players set up with a **join code**:
+`ADDRESS[:PORT]#FINGERPRINT`, the address and port they reach the server at (`:80` left out) and
+the certificate's SHA-256 in hex, which the server logs as it starts (`HTTPS on the HTTP port 80
+too, certificate ...`). Their launcher keeps both (`server` and `server_certificate` in the game's
+`crosscom.toml`) and talks to that server over HTTPS taking that certificate alone, on its web
+port, never falling back to plain HTTP. The client sends the game's online config request to the
+code's port too (the game asks for port 80; the client's lookup answers with the code's).
+
+The HTTPS side passes each request on to the HTTP side from `127.0.0.2`, which the server then
+trusts as a proxy (as Caddy): `X-Forwarded-For` names the client, and sign-ins through it count
+as HTTPS. So `https_port` needs `listen_ip` to be `0.0.0.0` or `127.0.0.1`.
+
+**Players on the server's own network.** A server whose `public_address` is a public one gives
+players on this machine, its network or a VPN its own address there (in the online config, and
+for the secure server after sign-in): sent to the public address, they'd go out through the router
+and back in, which many routers don't do, and their sign-in ticket (bound to the address it was
+issued to) would be refused. For everyone else, players on its network are at its public
+address. `answer_as_reached = true` does the first for a server whose `public_address` is a
+private one too (one for its network and VPN alone); leave it off in Docker, where the server's
+own address is its container's.
+
+## News
+
+The game shows news in its main menu (the Ghost Feed on the right) and on its Community Messages
+screen. Put it in `news.toml` next to the database (or the file `news = "..."` names in
+`crosscom-server.toml`); the server reads it each time a player signs in, so there's no restart:
+
+```toml
+[[news]]
+title = "Double XP weekend"          # up to 60 characters
+body = "All weekend, every ranked match."   # up to 500 bytes
+date = 2026-11-20                    # shown as the date; today if left out
+shows = "multiplayer"                # or "campaign" or "guerrilla"
+```
+
+The first item without `shows` appears in every view; others without it only under Community
+Messages. The game takes up to 14. With no `news.toml`, players see a short welcome.
+
+## Accounts
+
+**Players have no passwords.** Each player's launcher makes an identity the first time it runs: an
+Ed25519 key it keeps (encrypted for the Windows user), whose public half is the player's global
+id. A player's account on a server belongs to their identity: the launcher makes it by signing its
+name, and signs in by signing the server's name and the time, and the server answers a game token
+that the launcher gives the game in place of a password (the game's own sign-in is readable on the
+wire, so the token is good for this game on this server and nothing else). A player moves to
+another PC by moving their identity (the launcher's Settings). A name is letters, digits, `-`,
+`_` and `.`, up to 32; it's what others see in game.
+
+**Made by players**, when sign-up is on: the launcher does it, as `POST /accounts` with
+`{"name", "global_id", "time", "host", "signature", "code"}`, the signature the identity's over the
+name, the server's name as the player set it up (it must be the name the request reached this
+server by) and the time (within 5 minutes of the server's clock). It answers `201` with the
+account's ID, name and a game token, or an error with `{"error": "..."}`: `403` without the right
+code, `401` for a signature that doesn't match, `409` if the name is taken or the identity has an
+account already (saying which), `400` for a name the game can't use or a time that's off, `429`
+after too many tries (10 a day from one address; 200 sign-ups an hour in all, counting only those
+with the right code).
+
+If you leave sign-up open without a code, anyone who can reach the server can make accounts. The
+server refuses a code shorter than 12 characters; make it random (`openssl rand -base64 12`), not a
+word.
+
+**Made by you** (test players, bots): these have a password instead, which the game signs in with
+(set it as `password` in that copy's `crosscom.toml`; the launcher only makes identity accounts):
+
+```sh
+docker compose -f docker/compose.yaml exec server /app/crosscom-server \
+  --config /srv/crosscom/crosscom-server.toml add-account NAME
+```
+
+It asks for the password and reads one line (shown as you type it). Or pipe it in, with `-T` so
+Docker passes stdin on: `docker compose -f docker/compose.yaml exec -T server /app/crosscom-server
+--config /srv/crosscom/crosscom-server.toml add-account NAME < password.txt` (`-` in the
+password's place means the same). Giving the password on the command line (`add-account NAME
+PASSWORD`) still works, but it's then in your shell's history and, while it runs, the machine's
+process list.
+
+(Without Docker: `crosscom-server --config crosscom-server.toml add-account NAME`.)
+
+## The launcher's API
+
+Always on, on port 80 next to the online config. The launcher uses it; so can a website or a bot.
+
+`GET /api/info` gives the server's version, how many players are signed in to it and have played
+in the last 24 hours, the lobbies waiting for players, and the news (as the game shows it: the
+first 14 items, cut the same way; the date is today's for an item without one):
+
+```json
+{"name": "Cross-Com Enhanced", "game": "ghost-recon-future-soldier", "version": "0.1.6", "players_online": 3, "players_today": 8,
+ "waiting": [{"kind": "Quick Match", "mode": "Conflict", "players": 1}], "news": [
+  {"title": "Double XP weekend", "body": "All weekend, every ranked match.", "date": "2026-11-20", "shows": "multiplayer"}
+], "udp_ports": [21030, 21031]}
+```
+
+`game` says which game the server is for: the launcher and the overlay check it, and say so
+when an address reaches another game's server (on a machine that hosts both, see above).
+`shows` is `null`, `"multiplayer"`, `"campaign"` or `"guerrilla"`. A player counts from their
+sign-in until their game disconnects, or a minute after it stops answering. `waiting` lists the
+lobbies a Quick Match or squad match search would find (matchmade, with a public slot free, and
+its host's game heard from in the last minute), oldest first and at most 20: what kind, the mode when the lobby says it, and how many are in it,
+never who. A lobby a player needs DLC packs to join also has `packs`, their numbers (`[1, 3]`:
+Arctic Strike and Khyber Strike): its host's packs, since the game refuses a lobby whose host
+has a pack it hasn't, and its mode's (Stockade, Takeover). The overlay tells players in the
+game's menus when one starts waiting, or that one is waiting they can't join and which pack it
+needs, and the launcher shows it on Play. `udp_ports` are the
+sign-in ports, which clients' connection tests ask (see [Connection records](#connection-records)).
+A server whose `public_address` is a public one also gives it as `public_address`: a client
+that set the server up by an address on its own network (the host's own game, at `127.0.0.1`)
+then still forwards its game's port for the players on the internet.
+
+The `POST`s (`/api/key-login`, `/accounts`, the router reports) take JSON only, sent as
+`Content-Type: application/json` (`415` otherwise), and none from a web page: one carrying an
+`Origin` header, or a browser's `Sec-Fetch-Site` other than `same-origin` or `none`, is refused
+(`403`). Otherwise any website a player opened could have their browser post here in their
+name; a script, a bot or `curl` sends neither header. The HTTP side answers 64 connections at
+once, 4 from one address (behind Caddy, from one player), keeping the last 8 for the game's
+online config.
+
+`POST /api/key-login` with `{"global_id", "time", "host", "signature"}` signs a player's identity
+in (the signature over the server's name, as the request reached it, and the time): `200 {"pid":
+..., "name": ..., "token": ...}` with a new game token, `404` when the identity has no account here
+(only its holder can learn that), `401` when the signature doesn't match, was made for another
+server, or was used already (each goes through once), `400` for a time more than 5 minutes off.
+Failed tries count with the game's own sign-in: after 10 in 15 minutes from one address, or for
+one identity, it answers `429`. Like sign-up, it goes over HTTPS when the server has it; through a
+trusted proxy, both answer `403` to a request that didn't come over HTTPS.
+
+`POST /api/signed-in` with `{"account": ..., "token": ...}` (the account's game token) answers
+`200 {"signed_in": true | false}`: whether that account's game is signed in now. The overlay asks
+before it says the game signed in. Only the token's own account is answered (`401` otherwise),
+over HTTPS only, as the router reports are.
+
+`POST /api/check-host` with `{"web_port": 8080, "udp_ports": [21030, 21031]}` checks a server
+hosted at the caller's own address from outside, as a host's launcher asks the community server
+to: the web port for `/api/info` (a Cross-Com server says `game` there), and each UDP port for the
+address echo every Cross-Com server answers. It answers `{"address": ..., "web": "ok" | "no
+answer" | "another server", "udp": [{"port": ..., "answers": true}]}`. Only the caller's own
+address, only a public IPv4 one (`400` otherwise), up to 4 UDP ports, 3 checks a minute from an
+address (`429`).
+
+`POST /api/import-progress` with `{"global_id", "time", "host", "rows", "signature"}` brings a
+player's progress from another server into their account here (see
+[Progress from other servers](#progress-from-other-servers)): `rows` in hex, signed by their
+identity like a key sign-in. `200 {"rows": ...}` with how many were taken, `404` without an
+account here, `409` when the account has brought progress over before, `422` for numbers no game
+could have, `401` for a signature that doesn't match. Over HTTPS only, as sign-ins are.
+
+`GET /api/leaderboard?mode=conflict` ranks every player who has played that mode (`all`,
+`conflict`, `decoy`, `saboteur`, `siege`, `stockade` or `takeover`; `all` without one), from
+the numbers the game saves after each match: most wins first, then kills, then objectives, at
+most 100. The in-game overlay shows it.
+
+```json
+{"mode": "conflict", "modes": ["all", "conflict", ...], "rows": [
+  {"rank": 1, "name": "Kozak", "wins": 3, "losses": 1, "kills": 9, "deaths": 2, "objectives": 1, "seconds": 1140}
+]}
+```
+
+## Players' logs
+
+After each game, the player's client sends its log (`crosscom.log`, what the client DLLs did:
+signing in, the overlay, anything that failed) to the server, so when something breaks you can
+read what happened on their PC without asking them for files.
+
+**What and when.** Each run of the game has its own log: as the game starts, the last run's
+`crosscom.log` moves to `logs\crosscom-<date>-<time>.log` in the game's folder (the 20 newest are
+kept). The launcher sends the run that just ended as soon as a game it started exits (with the
+game's exit code), and any others still waiting as it starts. A game started without the launcher
+sends the earlier runs itself, over HTTPS, a little after it signs in. Each run is sent once;
+it's then renamed `*.sent.log`, and the player keeps it.
+
+**What's taken out first.** Before a log leaves the PC, the client takes out the Windows user
+name (wherever it appears, and the folder name in `C:\Users\<name>`) and what the game signs in
+with (its game token, or an operator account's password), should either be in it; both become
+`<user>` and `<password>`. The account name stays: the server
+knows it. A log over 2 MiB is cut to its first 256 KiB and its last 1.75 MiB. The copies on the
+player's PC aren't changed.
+
+**Who may send.** `POST /api/logs` is only taken from an address the account it names
+(`X-Crosscom-Account`) signed in to the game from in the last 24 hours (IPv4 exactly, IPv6 by its
+/64; behind Caddy, the player's own address), otherwise `403`. Where the player plays from stands
+in for a sign-in, so strangers can't fill your disk. Through Caddy
+it's only taken over HTTPS (`403` otherwise). On
+top of that: 20 an hour from one address (`429`), 4 MiB at most (`413`, refused from the
+`Content-Length` before the body is read), 4 at once in all and 2 from one account, each given 10
+seconds plus a second for every 32 KiB (a minute at most) and cut off after 10 seconds without a
+byte. Never from a web page (`403` with an `Origin` header). The same run sent twice gets the
+same report.
+
+**Where they're kept.** In `logs_dir` (`logs` beside the database: `/srv/crosscom/logs` in the
+Docker volume), a folder a day: `<YYYY-MM-DD>/<report id>-<account>.log`, with a `.json` beside it
+holding what the client said (account, client and launcher versions, DX11 or DX9, Windows
+version, the run's file name, the game's exit code: the launcher knows it on Windows), the client's address and when it came. `logs list` shows a crash's code in hex with what it means (`0xC0000005 (crash: access violation)`). A report ID
+is the time it came (UTC) and six random hex digits: `20261115-123456-ab12cd`; the launcher shows
+the player the last one in its Settings, so they can tell you which is theirs. Logs older than
+`logs_keep_days` (30) are deleted as new ones come, and past `logs_max_mb` (2048) in all, the
+oldest of whichever account takes the most space: an account sending many only pushes out its
+own. They're never served over HTTP.
+
+**Reading them:**
+
+```sh
+docker compose -f docker/compose.yaml exec server /app/crosscom-server \
+  --config /srv/crosscom/crosscom-server.toml logs list          # newest first
+docker compose -f docker/compose.yaml exec server /app/crosscom-server \
+  --config /srv/crosscom/crosscom-server.toml logs show 20261115-123456-ab12cd
+```
+
+(Without Docker: `crosscom-server --config crosscom-server.toml logs list`.) The files are plain
+text in the volume too.
+
+**Turning it off.** `accept_logs = false` (`CROSSCOM_ACCEPT_LOGS=false`) and the server refuses
+them all (`403`). Players turn sending off in the launcher's Settings ("Send game logs to the
+server after each game") or with `send_logs = false` in `crosscom.toml`.
+
+**Tell your players.** Something like: "After each game, your Cross-Com client sends its log to
+this server so we can fix problems. It says what the client did (signing in, errors), your
+account name, your Windows version and your IP address; your Windows user name and your sign-in
+token are taken out first. Logs are kept for 30 days and only the server's hosts read them. Turn it off
+in the launcher's Settings."
+
+## The relay
+
+Matches are peer to peer: the server introduces the players and has their games punch through
+their routers. That fails between some routers: those that give each destination a port of its
+own (a symmetric NAT: Cloudflare's WARP, many mobile carriers and some ISPs), and two players who
+both have one can't reach each other at all. For them the server relays the match: each such
+player gets a UDP port of the server's (`relay_ports`, by default the 16 after the secure port:
+21032 to 21047), their games are told to reach each other there, and the server passes their
+packets on. No setting is needed on the players' side; it works with any client.
+
+- **Who goes through it:** a player whose game reaches the server's two UDP ports from different
+  public ports (its connection gives each destination a port of its own), on Cloudflare's WARP
+  (seen at `104.28.0.0/16`), or whose client reports a symmetric NAT and no port forward, from
+  their first lobby; and
+  two players whose join failed within seconds, or whose games already reached each other through
+  the relay, for the next two hours (from their next lobby: the game learns where it's reached as
+  it opens Multiplayer). The relay's address is also offered to every player as a last resort,
+  after their own. `relay_all = true` (`CROSSCOM_RELAY_ALL`) puts everyone through it, for
+  players whose direct connections mostly fail.
+- **What it costs:** the server carries those players' match traffic, a few KiB a second each
+  (bursts as a match loads), and each takes a port while it plays; with every port taken, the
+  quietest player's goes to the next. Matches through it go by way of the server, so they're
+  slower than direct ones between players near each other and far from it.
+- **Who it reaches:** a port takes packets only from the players its player was introduced to
+  (in a session together, a lobby they chose, an invitation), at the addresses the server sees
+  them at, and only so much a second. It reaches no one a direct connection couldn't.
+- **Its ports** must be open, or forwarded to the server, like the others. `relay_ports = "off"`
+  turns it off; with fewer ports, fewer players are relayed at once. The log says when it starts
+  carrying two players (`Relaying ...`) and when it decides a pair needs it, and warns, at most
+  once a minute, when players needed a port while every one was in use (`Relay full: ...`): more
+  ports are the answer.
+
+## Connection records
+
+Players' games connect to each other, and the game doesn't tell the server when they can't: a
+player who can't reach a match's host leaves the session after half a minute or so, and their
+game says "Connection to server lost". So the server records how each join went, to show how
+often that happens and with which routers.
+
+**What's recorded.** A join is noted when a player joins a session (or its host adds them), with
+the NAT probes they ask for meanwhile, and recorded when it ends: how long they stayed, and how it
+ended (they left, the host took them out, their game lost the server, or the host had gone
+first). A join that ends within 90 seconds is counted as ending early: likely a failed
+connection, though a player backing out of a lobby looks the same. A join can also fail before
+it starts: a player picks a lobby from a search, can't reach its host, and gives up (their game
+then hosts a lobby of its own). A lobby picked whose host hasn't added the player within 60
+seconds is recorded as `unreached`. Each record also has what both
+players' clients said about their routers: whether they forward the game's port, and how they map
+ports (consistent, or symmetric: a port per destination, which other players mostly can't punch
+through). Records name players by account, with no addresses, and are kept in the database for
+90 days. A join that ends early is also logged (`... ended after 33 s: left`).
+
+**Reading them:**
+
+```sh
+docker compose -f docker/compose.yaml exec server /app/crosscom-server \
+  --config /srv/crosscom/crosscom-server.toml connections 30     # the last 30 days
+```
+
+```text
+Joins in the last 30 days: 120
+  failed or ended within 90 s: 9 (8%)
+    never got in: the host never added them: 3
+    the player left: 3
+    the host took them out: 1
+    their game lost the server: 2
+  (and 4 ended because the host had gone, not counted)
+
+By the joining player's router                  joins  ended early
+  port forwarded                                    51      1 (  2%)
+  no forward, consistent NAT                        58      4 (  7%)
+  no forward, symmetric NAT                         11      4 ( 36%)
+
+By both players' routers                        joins  ended early
+  either forwarded                                  70      2 (  3%)
+  ...
+
+Players whose joins ended early most often:
+  Kozak                    3 of 5
+```
+
+A player near the top of that last list, with a symmetric NAT and no forward, is one to ask to
+turn on UPnP, or to run the launcher's connection test (Settings › Network). In testing, a
+player behind a symmetric NAT couldn't get into a lobby whose host had no forward either
+(`unreached`), and got in as soon as the host's router forwarded.
+
+**Whether players can be reached where they announce themselves.** When a game registers its
+addresses, or its client reports a new forward (not the same one renewed), the server checks the address other players will be
+given first: it sends a NAT probe there from a socket of its own, one the player's router has
+never seen, and waits a second and a half for the game to answer, as games answer each other's.
+An answer means the address takes packets from anyone, so any player can join that game's
+matches (`... answers at 203.0.113.7:2346 from anywhere`); none means only players whose games
+can punch through can (`... didn't answer ... from outside`). Records note it for both players,
+and the summary sums joins up by the host's (`By the host's announced address`). A router that
+lets in anything from an address its player has already sent to, whatever the port, counts as
+reachable here, as the server's address is one it has.
+
+**Matchmaking around it.** A player whose router gives a port per destination (a symmetric NAT,
+as their client reports) and doesn't forward the game's port can't punch through to a host. Their
+Quick Match searches aren't offered lobbies whose host was checked and can't be reached from
+outside (logged: `... can't punch through ...: not offered 1 lobby(ies) ...`), so their game
+hosts a lobby of its own instead of trying a join that would fail. Hosts not checked are offered
+as before, and so is every lobby to everyone else; invitations and joining a friend aren't
+touched.
+
+**When a game announces the wrong adapter.** A PC with a VPN, Hyper-V or VirtualBox may have its
+game announce that adapter's address on its network instead of the one that reaches the server.
+The client's router report names the right one, and carries the player's game token as proof it's
+theirs: the server then puts it first for players at the same house, and logs `... announced
+another adapter's address than the one reaching the server`. A report without a token (an older
+client) is kept only when it names the socket the game announced, so someone else behind the
+same public address can't point the player's joins elsewhere.
+In testing, the game picked its peer-to-peer address well: on a PC whose VPN adapter (Tailscale)
+had a lower interface metric than its Wi-Fi, it announced the Wi-Fi address for peer-to-peer and
+listed the VPN's only for its connection to the server, which isn't given to other players.
+
+**Where the router details come from.** While the game runs, the client reports the game's
+peer-to-peer socket on the player's network to `POST /api/forward`, with the port the router
+forwards to it, if any:
+
+```json
+{"account": "Kozak", "local": "192.168.1.20:2346", "forward": {"port": 40000, "how": "UPnP"}, "nat": "consistent"}
+```
+
+The server takes it as the named player's when their game is seen at the address it came from
+(from a client that names no one, the player seen there whose game registered that socket)
+(`200 {"address": ..., "port": ..., "open": ...}`: where it sees the caller, the socket's public
+port once the game has registered it, and whether the server reached the game at its announced
+address, once checked). A forward is then given to the other players in that player's matches
+first, on the address the server sees the player at, for 35 minutes from each report (the client
+renews it every 10). It isn't given to players on the same network: they get each other's
+private addresses first.
+
+`POST /api/reach` with `{"port": 40001, "nonce": "0123abcd..."}` sends `crosscom-reach ` and the
+nonce, once, to that port at the caller's own address, which is how the client checks a forward
+works. It only sends to the caller, to port 1024 or above, smaller than the request, and 4 a
+minute from an address; reports are 12 a minute. Both take no password, and go over HTTPS:
+through Caddy, the server refuses them over plain HTTP (`403`).
+
+**Tell your players**, with the logs note: "While you play online, your client also tells this
+server about your router (your PC's address on your network, the port it forwards to the game,
+how it handles ports), and the server records how each join into a match went, by account and
+without addresses, for 90 days. Turning off port forwarding in the launcher's Settings stops the
+router report."
+
+## Progress from other servers
+
+Players who played online somewhere else first can bring their progress with them, once: in the
+launcher, **Settings › Saves › Bring my progress over**. They start the game for the server they
+played on, wait in its main menu, and the launcher reads their statistics from the game's memory
+(the Career characters and loadouts, and the numbers the game keeps) and sends them here, signed
+by their identity.
+
+The launcher is open source, so anyone could send any numbers. The server takes an import on its
+own terms:
+
+- **Once per account.** A second import is refused.
+- **Only what a profile can hold:** no Career character above level 80 (the game's highest, with
+  all three DLC packs), no negative leaderboard number, nothing over the limits a game's own
+  saving has. The challenges' numbers (about friends on the other server) aren't taken.
+- **Off the leaderboard until played on.** An account that imported is left off the leaderboard
+  until it has played a ranked match here.
+- **Undone by you.** What the account had before is kept with the import.
+
+```sh
+docker compose -f docker/compose.yaml exec server /app/crosscom-server \
+  --config /srv/crosscom/crosscom-server.toml imports                # who brought progress over
+docker compose -f docker/compose.yaml exec server /app/crosscom-server \
+  --config /srv/crosscom/crosscom-server.toml imports undo Kozak     # back as it was before
+```
+
+Undoing an import puts the account's statistics back as they were before it (what they've played
+here since goes too), and lets them import again.
+
+## Checking it works
+
+`crosscom-testbot` signs in the way the game does and checks each step:
+
+```sh
+cargo run -p crosscom-testbot -- SERVER_ADDRESS NAME PASSWORD             # an account you made
+cargo run -p crosscom-testbot -- SERVER_ADDRESS NEWNAME x --signup CODE    # a new identity's account
+```
+
+Two bots, or a bot and the game, test matchmaking: one runs with `--host 60`, the other with
+`--join`. `--reach` checks what the client does about players' routers: the address echo on both
+UDP ports, the router report and the reach packet (run it on the server's own machine, at
+`127.0.0.1`: its reach packet goes to a socket it opens there).
+
+## Upgrading
+
+```sh
+git pull
+docker compose -f docker/compose.yaml up -d --build
+```
+
+Accounts and statistics stay in the volume.
+
+### Older clients
+
+A server refuses launchers and game clients older than its own release (from 0.1.4: they say
+their release as they sign in, and one that says nothing is older), so everyone playing on it runs
+what it was made for. The player is told what to do:
+
+- **An older launcher** signing in or signing up gets `426 Upgrade Required` and "This server needs
+  Cross-Com 0.1.5 or newer, and this launcher is 0.1.4. Update the launcher…", which it shows. A
+  current launcher reads the server's minimum from `/api/info` (`min_client`), says so on its Play
+  page, and doesn't start a game the server would turn away.
+- **An older game client** (the game started without the launcher, from Steam or Ubisoft Connect,
+  with an old Cross-Com client in it) is refused as it signs in; the game only shows that it can't
+  connect, and the server's log says why. Play in an up-to-date launcher updates the client.
+
+Upgrading the server therefore means players update too: the launcher offers each release as it
+comes out. To let older ones in while they do, set `min_client_version` (`CROSSCOM_MIN_CLIENT_VERSION`)
+to the oldest release to let in, such as `0.1.4`, or `off` for any. Logs and router reports are
+taken from any client, old or new.

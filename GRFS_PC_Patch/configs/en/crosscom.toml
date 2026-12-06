@@ -1,0 +1,48 @@
+# Cross-Com Enhanced: community server and Steam SDR relay settings (English)
+# Read by ubiorbitapi_r2_loader.dll / uplay_r1_loader.dll in the game folder.
+
+# Community server address:
+# - "127.0.0.1:21080" (default) uses the Cross-Com server bundled with the patch (online play through the Steam SDR relay)
+# - For a public community server (e.g. "grfs.example.com"), put its address here and set steam_relay = false
+server = "127.0.0.1:21080"
+
+# Sign-in account (at most 79 characters; the local server registers it by itself). On your first start press F5 > ACCOUNT and pick a unique name
+username = "Ghost"
+password = "offline"
+cd_key = "GRFS-OFFL-INE0-0000"
+
+# Language of the in-game console (F5): "en" (English) or "zh-CN" (Simplified Chinese). The console's top-left switch changes it too
+language = "en"
+
+# Offline save folder (relative to the game folder, or an absolute path; empty = GRFSFIX_Saves in the game folder)
+save_dir = "GRFSFIX_Saves"
+
+# The in-game F5 console (true / false)
+overlay = true
+overlay_key = "F5"
+
+# Fewest players to start a Quick Match (ranked) game (2-12; 2 suits a small community)
+quick_match_min_players = 2
+
+# Skip the three startup movies (true / false)
+skip_intro_videos = false
+
+# Log level (error / warn / info / debug / trace), written to crosscom.log
+log_level = "info"
+
+# Upload logs to the community server by itself (false recommended for local and relay play)
+send_logs = false
+
+# With a public server, ask the router to forward UDP 2346 (UPnP / PCP / NAT-PMP)
+port_forwarding = true
+
+# === Local community server + Steam Spacewar SDR relay ===
+# When server is 127.0.0.1 / localhost, start the bundled GRFSFIX_Server\crosscom-server.exe
+auto_local_server = true
+
+# Valve's encrypted Steam SDR relay (AppID 480 Spacewar, run by grfsfix_steam_bridge.exe)
+# Lets Steam friends right-click > Join Game and gets through symmetric NATs (false = plain Cross-Com, straight to the community server)
+steam_relay = true
+
+# Steam lobby policy: "auto" (join a friend's room first, else host one), "host" (always host), "join" (always search and join)
+steam_lobby_mode = "auto"

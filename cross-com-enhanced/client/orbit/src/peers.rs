@@ -1,0 +1,1389 @@
+//! What the game's peer-to-peer socket does, in the log: which players it tries to reach, whether
+//! they answer, and when one goes quiet. A join that fails shows here as a player who never
+//! answered (the routers didn't let the packets through), or one who answered and went quiet
+//! (the match lost them), next to the lobby and match the game was in.
+//!
+//! ws2_32's `sendto`, `recvfrom`, `WSASendTo` and `WSARecvFrom` are hooked (the game uses both
+//! kinds), and only traffic on the game's peer-to-peer socket (bound to
+//! `crosscom_client_net::keep::GAME_PEER_PORT`) is counted. Packets to the server's own UDP
+//! ports (sign-in and the address echo) aren't players; other ports at the server's address are
+//! the relay, carrying a player's packets. A receive that completes later (overlapped) is
+//! counted when the game asks for its result, or when it starts the next receive with the same
+//! `OVERLAPPED`, which it does only once the last one completed.
+//!
+//! The hooks count, and send a large packet to another player in pieces and put one that came in
+//! pieces back together before the game reads it (`split.rs`); a thread of its own writes the
+//! log, once a second at most.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::net::SocketAddrV4;
+use std::time::Duration;
+use std::time::Instant;
+
+use crate::wire::Counts;
+
+/// Sending with no answer for this long: the player can't be reached.
+const NO_ANSWER: Duration = Duration::from_secs(10);
+/// Heard from, then nothing for this long: gone quiet.
+const QUIET: Duration = Duration::from_secs(8);
+/// Nothing either way for this long: done with, and summed up.
+const FORGET: Duration = Duration::from_secs(60);
+/// The most players tracked at once (anyone can send to the game's socket).
+const MAX_PEERS: usize = 64;
+/// How many seconds of a connection's traffic are kept, for what came before its end.
+const RECENT: u64 = 10;
+/// Messages both ways, then none either way for this long: the connection has stopped, and
+/// which game stopped sending first is said.
+const STOPPED: Duration = Duration::from_secs(3);
+/// How many bytes of a player's first packet each way go in the log.
+const HEADER_BYTES: usize = 12;
+/// How many bytes of a packet the hooks read (for the debug log's dump; the kind needs fewer).
+const READ_BYTES: usize = 24;
+/// How many packets each way are dumped to the debug log, per player.
+const DUMPED: u16 = 80;
+
+#[derive(Debug, Clone)]
+struct Peer {
+    first: Instant,
+    sent: u64,
+    heard: u64,
+    last_sent: Option<Instant>,
+    first_heard: Option<Instant>,
+    last_heard: Option<Instant>,
+    said_no_answer: bool,
+    said_quiet: bool,
+    wire: Wire,
+}
+
+/// What the game's connection with a player carried, by kind (see `wire.rs`).
+#[derive(Debug, Clone, Default)]
+struct Wire {
+    sent: Counts,
+    heard: Counts,
+    /// When the last message went each way.
+    last_message_sent: Option<Instant>,
+    last_message_heard: Option<Instant>,
+    first_message: Option<Instant>,
+    /// That it stopped was said (until messages come again).
+    said_stopped: bool,
+    /// The first packet each way was put in the log.
+    shown_sent: bool,
+    shown_heard: bool,
+    /// Packets each way dumped to the debug log so far.
+    dumped_sent: u16,
+    dumped_heard: u16,
+    /// The last seconds' counts: (seconds since the first packet, sent, received).
+    seconds: VecDeque<(u64, Counts, Counts)>,
+}
+
+impl Peer {
+    fn new(now: Instant) -> Self {
+        Self {
+            first: now,
+            sent: 0,
+            heard: 0,
+            last_sent: None,
+            first_heard: None,
+            last_heard: None,
+            said_no_answer: false,
+            said_quiet: false,
+            wire: Wire::default(),
+        }
+    }
+
+    /// Counts a packet one way (`sent`, else received), and says what it set up or ended.
+    fn count(&mut self, peer: SocketAddrV4, now: Instant, packet: &[u8], size: usize, sent: bool, events: &mut Vec<Event>) {
+        // Bytes that couldn't be read: counted above, but not by kind.
+        if packet.is_empty() {
+            return;
+        }
+        let kind = crate::wire::kind(packet, size);
+        let w = &mut self.wire;
+        let dumped = if sent { &mut w.dumped_sent } else { &mut w.dumped_heard };
+        if *dumped < DUMPED {
+            *dumped += 1;
+            events.push(Event::Packet {
+                peer,
+                sent,
+                at: now - self.first,
+                size,
+                bytes: crate::wire::hex(packet, READ_BYTES),
+            });
+        }
+        let shown = if sent { &mut w.shown_sent } else { &mut w.shown_heard };
+        if !*shown {
+            *shown = true;
+            events.push(Event::FirstPacket {
+                peer,
+                sent,
+                bytes: crate::wire::hex(packet, HEADER_BYTES),
+            });
+        }
+        let second = now.duration_since(self.first).as_secs();
+        if w.seconds.back().is_none_or(|s| s.0 != second) {
+            w.seconds.push_back((second, Counts::default(), Counts::default()));
+            while w.seconds.len() > RECENT as usize + 1 {
+                w.seconds.pop_front();
+            }
+        }
+        if let Some((_, s, h)) = w.seconds.back_mut() {
+            if sent { s } else { h }.add(kind);
+        }
+        if sent { &mut w.sent } else { &mut w.heard }.add(kind);
+        if matches!(kind, crate::wire::Kind::Message { .. }) {
+            w.first_message.get_or_insert(now);
+            *if sent { &mut w.last_message_sent } else { &mut w.last_message_heard } = Some(now);
+            w.said_stopped = false;
+        }
+    }
+
+    /// Whether messages went both ways and then stopped both ways for [`STOPPED`] by `now`: the
+    /// event saying which game stopped first, once.
+    fn stopped(&mut self, peer: SocketAddrV4, now: Instant) -> Option<Event> {
+        let w = &mut self.wire;
+        let (Some(sent), Some(heard), Some(first)) = (w.last_message_sent, w.last_message_heard, w.first_message) else {
+            return None;
+        };
+        let last = sent.max(heard);
+        if w.said_stopped || now.duration_since(last) < STOPPED {
+            return None;
+        }
+        w.said_stopped = true;
+        let end = last.duration_since(self.first).as_secs();
+        let recent = w.seconds.iter().filter(|s| s.0 + RECENT >= end && s.0 <= end).map(|&(at, s, h)| (end - at, s, h)).collect();
+        Some(Event::Stopped {
+            peer,
+            this_game_first: sent < heard,
+            gap: if sent < heard { heard - sent } else { sent - heard },
+            lasted: last - first,
+            sent: w.sent,
+            heard: w.heard,
+            recent,
+        })
+    }
+
+    fn last(&self) -> Instant {
+        self.last_sent.max(self.last_heard).unwrap_or(self.first)
+    }
+}
+
+/// Something worth a line in the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// The game started sending to a player (a probe, a join), or heard from one first.
+    Trying { peer: SocketAddrV4, heard_first: bool },
+    /// The player answered, this long after the game first sent to them.
+    Answered { peer: SocketAddrV4, after: Duration },
+    /// Sent to for this long, so many packets, and never heard from.
+    NoAnswer { peer: SocketAddrV4, sent: u64, after: Duration },
+    /// Heard from for this long, then nothing for `quiet`.
+    Quiet { peer: SocketAddrV4, after: Duration, quiet: Duration },
+    /// Heard from again after going quiet for this long.
+    Back { peer: SocketAddrV4, gap: Duration },
+    /// Nothing either way for a while: what there was.
+    Done {
+        peer: SocketAddrV4,
+        sent: u64,
+        heard: u64,
+        lasted: Duration,
+        /// By kind (see `wire.rs`): sent, received.
+        wire: (Counts, Counts),
+    },
+    /// The first packet one way (`sent`, else received): its first bytes, in hex.
+    FirstPacket { peer: SocketAddrV4, sent: bool, bytes: String },
+    /// One of a player's first packets, for the debug log: when, how long, its first bytes.
+    Packet {
+        peer: SocketAddrV4,
+        sent: bool,
+        at: Duration,
+        size: usize,
+        bytes: String,
+    },
+    /// Messages went both ways, then stopped: which game stopped sending first, and how long
+    /// before the other.
+    Stopped {
+        peer: SocketAddrV4,
+        this_game_first: bool,
+        gap: Duration,
+        /// From the first message to the last.
+        lasted: Duration,
+        sent: Counts,
+        heard: Counts,
+        /// The last seconds before: (seconds before the end, sent, received).
+        recent: Vec<(u64, Counts, Counts)>,
+    },
+}
+
+/// The players the game's socket talks to.
+#[derive(Debug, Default)]
+pub(crate) struct Tracker {
+    peers: HashMap<SocketAddrV4, Peer>,
+    events: Vec<Event>,
+    /// The server's address: a port there is a player (through the relay) when the game sent
+    /// there first (the relay passes nothing on before both players have). One that sent first
+    /// is the server checking the game can be reached from outside (which the game answers):
+    /// those are in `checks`, and left out.
+    server: Option<std::net::Ipv4Addr>,
+    checks: std::collections::HashSet<SocketAddrV4>,
+}
+
+impl Tracker {
+    fn peer(&mut self, peer: SocketAddrV4, now: Instant, heard: bool) -> Option<&mut Peer> {
+        if !self.peers.contains_key(&peer) {
+            if self.peers.len() >= MAX_PEERS {
+                return None;
+            }
+            self.peers.insert(peer, Peer::new(now));
+            self.events.push(Event::Trying { peer, heard_first: heard });
+        }
+        self.peers.get_mut(&peer)
+    }
+
+    /// The game sent `packet` to `peer`.
+    pub(crate) fn sent(&mut self, peer: SocketAddrV4, now: Instant, packet: &[u8], size: usize) {
+        if self.checks.contains(&peer) {
+            return;
+        }
+        let mut events = Vec::new();
+        if let Some(p) = self.peer(peer, now, false) {
+            p.sent += 1;
+            p.last_sent = Some(now);
+            p.count(peer, now, packet, size, true, &mut events);
+        }
+        self.events.extend(events);
+    }
+
+    /// Where the server is (see [`Tracker::server`]).
+    pub(crate) fn set_server(&mut self, ip: Option<std::net::Ipv4Addr>) {
+        self.server = ip;
+    }
+
+    /// The game received `packet` from `peer`.
+    pub(crate) fn heard(&mut self, peer: SocketAddrV4, now: Instant, packet: &[u8], size: usize) {
+        if Some(*peer.ip()) == self.server && !self.peers.contains_key(&peer) {
+            if self.checks.len() < MAX_PEERS {
+                self.checks.insert(peer);
+            }
+            return;
+        }
+        let Some(p) = self.peer(peer, now, true) else {
+            return;
+        };
+        p.heard += 1;
+        let event = match p.last_heard {
+            None => p.last_sent.map(|_| Event::Answered { peer, after: now - p.first }),
+            Some(last) if p.said_quiet => Some(Event::Back { peer, gap: now - last }),
+            Some(_) => None,
+        };
+        p.first_heard.get_or_insert(now);
+        p.last_heard = Some(now);
+        p.said_quiet = false;
+        if p.sent > 0 {
+            p.said_no_answer = false;
+        }
+        let mut events: Vec<Event> = event.into_iter().collect();
+        p.count(peer, now, packet, size, false, &mut events);
+        self.events.extend(events);
+    }
+
+    /// What happened since the last call, as of `now`: the events, and players done with.
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<Event> {
+        let mut events = std::mem::take(&mut self.events);
+        let mut done = Vec::new();
+        for (&peer, p) in &mut self.peers {
+            events.extend(p.stopped(peer, now));
+            if now.duration_since(p.last()) >= FORGET {
+                done.push(peer);
+                continue;
+            }
+            match (p.first_heard, p.last_heard) {
+                (None, _) if !p.said_no_answer && p.sent > 0 && now.duration_since(p.first) >= NO_ANSWER => {
+                    p.said_no_answer = true;
+                    events.push(Event::NoAnswer {
+                        peer,
+                        sent: p.sent,
+                        after: now - p.first,
+                    });
+                }
+                (Some(first), Some(last)) if !p.said_quiet && now.duration_since(last) >= QUIET => {
+                    p.said_quiet = true;
+                    events.push(Event::Quiet {
+                        peer,
+                        after: last - first,
+                        quiet: now - last,
+                    });
+                }
+                _ => {}
+            }
+        }
+        for peer in done {
+            if let Some(p) = self.peers.remove(&peer) {
+                events.push(Event::Done {
+                    peer,
+                    sent: p.sent,
+                    heard: p.heard,
+                    lasted: p.last() - p.first,
+                    wire: (p.wire.sent, p.wire.heard),
+                });
+            }
+        }
+        events
+    }
+}
+
+/// `d` for people, to a tenth of a second under a minute.
+fn secs(d: Duration) -> String {
+    if d < Duration::from_secs(60) {
+        format!("{:.1} s", d.as_secs_f32())
+    } else {
+        format!("{} min {} s", d.as_secs() / 60, d.as_secs() % 60)
+    }
+}
+
+/// Whether `peer` is an address on a home or carrier network (private, shared or link-local),
+/// which a player elsewhere can't reach: a game is given the other player's such address too.
+fn on_a_network(peer: SocketAddrV4) -> bool {
+    let ip = peer.ip();
+    let [a, b, ..] = ip.octets();
+    ip.is_private() || ip.is_link_local() || (a == 100 && (64..128).contains(&b))
+}
+
+/// An event as a log line; `who` names the address (a player, or one through the relay).
+pub(crate) fn line(event: &Event, who: impl Fn(SocketAddrV4) -> String) -> String {
+    match *event {
+        Event::Trying { peer, heard_first: false } => format!("Peer {}: sending to it", who(peer)),
+        Event::Trying { peer, heard_first: true } => format!("Peer {}: it sent first", who(peer)),
+        Event::Answered { peer, after } => format!("Peer {}: answered after {}", who(peer), secs(after)),
+        Event::NoAnswer { peer, sent, after } if on_a_network(peer) => format!(
+            "Peer {}: no answer after {} ({sent} packets sent) at its address on its own network, which only players on that network reach",
+            who(peer),
+            secs(after)
+        ),
+        Event::NoAnswer { peer, sent, after } => format!(
+            "Peer {}: no answer after {} ({sent} packets sent): the routers between don't let its packets through",
+            who(peer),
+            secs(after)
+        ),
+        Event::Quiet { peer, after, quiet } => format!("Peer {}: went quiet after {} connected (nothing for {})", who(peer), secs(after), secs(quiet)),
+        Event::Back { peer, gap } => format!("Peer {}: heard from again after {} quiet", who(peer), secs(gap)),
+        Event::Done { peer, sent, heard, lasted, wire } => {
+            let mut s = format!("Peer {}: done ({sent} packets sent, {heard} received, over {})", who(peer), secs(lasted));
+            if !wire.0.is_empty() || !wire.1.is_empty() {
+                s.push_str(&format!("; sent {}; received {}", wire.0.describe(), wire.1.describe()));
+            }
+            s
+        }
+        Event::FirstPacket { peer, sent: true, ref bytes } => format!("Peer {}: first packet sent starts {bytes}", who(peer)),
+        Event::FirstPacket { peer, sent: false, ref bytes } => format!("Peer {}: first packet received starts {bytes}", who(peer)),
+        Event::Packet { peer, sent, at, size, ref bytes } => format!("Peer {}: {} {size} bytes at {}: {bytes}", who(peer), if sent { "sent" } else { "received" }, secs(at)),
+        Event::Stopped {
+            peer,
+            this_game_first,
+            gap,
+            lasted,
+            sent,
+            heard,
+            ref recent,
+        } => {
+            let first = if this_game_first { "this game" } else { "the other game" };
+            // Within one round trip, which came first says little.
+            let who_first = if gap < Duration::from_millis(100) {
+                format!("both games stopped sending about the same time ({first} a moment first)")
+            } else {
+                format!("{first} stopped sending first, {} before the other", secs(gap))
+            };
+            let timeline = recent
+                .iter()
+                .map(|(before, s, h)| format!("-{before} s {} / {}", s.short(), h.short()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!(
+                "Peer {}: messages stopped after {}: {who_first}. Sent {}; received {}. Last seconds (sent / received): {timeline}",
+                who(peer),
+                secs(lasted),
+                sent.describe(),
+                heard.describe()
+            )
+        }
+    }
+}
+
+#[cfg(windows)]
+mod hooks {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::net::Ipv4Addr;
+    use std::net::SocketAddr;
+    use std::net::SocketAddrV4;
+    use std::sync::atomic::AtomicU16;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use log::error;
+    use log::info;
+    use retour::static_detour;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Foundation::SetLastError;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    use super::Tracker;
+    use crate::split::Arrived;
+    use crate::split::Joiner;
+
+    type Socket = usize;
+    const AF_INET: u16 = 2;
+    const SOCKET_ERROR: i32 = -1;
+    const MSG_PEEK: i32 = 2;
+    /// `sizeof(SOCKADDR_IN)`.
+    const SOCKADDR_IN: usize = 16;
+
+    static_detour! {
+        static SendTo: unsafe extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32;
+        static RecvFrom: unsafe extern "system" fn(Socket, *mut u8, i32, i32, *mut u8, *mut i32) -> i32;
+        static WsaSendTo: unsafe extern "system" fn(Socket, *const c_void, u32, *mut u32, u32, *const u8, i32, *mut c_void, *const c_void) -> i32;
+        static WsaRecvFrom: unsafe extern "system" fn(Socket, *const c_void, u32, *mut u32, *mut u32, *mut u8, *mut i32, *mut c_void, *const c_void) -> i32;
+        static WsaGetOverlappedResult: unsafe extern "system" fn(Socket, *const c_void, *mut u32, i32, *mut u32) -> i32;
+    }
+
+    type GetSockNameFn = unsafe extern "system" fn(Socket, *mut u8, *mut i32) -> i32;
+    type Proc = unsafe extern "system" fn() -> isize;
+    type SendToFn = unsafe extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32;
+    type RecvFromFn = unsafe extern "system" fn(Socket, *mut u8, i32, i32, *mut u8, *mut i32) -> i32;
+    type WsaSendToFn = unsafe extern "system" fn(Socket, *const c_void, u32, *mut u32, u32, *const u8, i32, *mut c_void, *const c_void) -> i32;
+    type WsaRecvFromFn = unsafe extern "system" fn(Socket, *const c_void, u32, *mut u32, *mut u32, *mut u8, *mut i32, *mut c_void, *const c_void) -> i32;
+    type GetOverlappedResultFn = unsafe extern "system" fn(Socket, *const c_void, *mut u32, i32, *mut u32) -> i32;
+
+    /// `WSABUF`: a buffer's length and address.
+    #[repr(C)]
+    struct WsaBuf {
+        len: u32,
+        buf: usize,
+    }
+
+    /// A receive under way on the peer socket: where the sender's address and the packet will be.
+    #[derive(Clone, Copy)]
+    struct Recv {
+        from: usize,
+        buf: usize,
+        cap: usize,
+    }
+
+    /// A send with the game's `OVERLAPPED` that isn't the game's packet as it gave it: the last
+    /// piece of a large packet (kept, with its WSABUF, until that `OVERLAPPED` is used again: the
+    /// send may finish after the call returns), or the bridge's [`NO_OP`] for a packet that went
+    /// over SDR (nothing to keep). `len`: the packet's whole length, which the game is told was sent.
+    struct Sending {
+        _kept: Option<(Vec<u8>, Box<WsaBuf>)>,
+        len: u32,
+    }
+
+    /// What an overlapped send that went over SDR finishes with, to the bridge, which ignores it
+    /// (the packet itself went from steam_sdr's own socket). A constant: nothing to keep alive
+    /// until the send is over.
+    static NO_OP: [u8; 5] = *b"GFS1\x00";
+
+    /// How often a hello goes again to a port of the server the game keeps sending to.
+    const HELLO_AGAIN: Duration = Duration::from_secs(20);
+    /// When a hello last went to each of the server's ports (the address echo's, the relay's).
+    static HELLOS: Mutex<Option<HashMap<SocketAddrV4, Instant>>> = Mutex::new(None);
+
+    /// The most large packets being sent at once (the game has a few `OVERLAPPED`s).
+    const MAX_SENDING: usize = 64;
+
+    static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
+    /// Receives under way: the `OVERLAPPED`'s address, and where what comes will be.
+    static PENDING: Mutex<Option<HashMap<usize, Recv>>> = Mutex::new(None);
+    /// Large packets' last pieces being sent, by `OVERLAPPED`.
+    static SENDING: Mutex<Option<HashMap<usize, Sending>>> = Mutex::new(None);
+    static JOINER: Mutex<Option<Joiner>> = Mutex::new(None);
+    /// The next large packet's number.
+    static NUMBER: AtomicU16 = AtomicU16::new(0);
+    /// Large packets sent in pieces, and put back together.
+    static SPLIT: AtomicU64 = AtomicU64::new(0);
+    static JOINED: AtomicU64 = AtomicU64::new(0);
+    static GETSOCKNAME: std::sync::OnceLock<GetSockNameFn> = std::sync::OnceLock::new();
+
+    fn with(f: impl FnOnce(&mut Tracker)) {
+        let mut t = TRACKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(t.get_or_insert_with(Tracker::default));
+    }
+
+    /// An IPv4 address in a `SOCKADDR` the game passed (read only once its length says it's one).
+    fn address(at: *const u8, len: usize) -> Option<SocketAddrV4> {
+        if at.is_null() || len < SOCKADDR_IN {
+            return None;
+        }
+        let bytes = crate::memory::read(at as usize, SOCKADDR_IN)?;
+        if u16::from_le_bytes([bytes[0], bytes[1]]) != AF_INET {
+            return None;
+        }
+        let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+        Some(SocketAddrV4::new(Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]), port))
+    }
+
+    /// Whether `s` is the game's peer-to-peer socket: bound to 2346, or a little above when that was
+    /// taken (a Windows run played on 2347; both ends must agree on it, or one splits a large packet
+    /// the other never puts back together).
+    fn is_peer_socket(s: Socket) -> bool {
+        peer_port(s).is_some()
+    }
+
+    /// The port of `s`, if it's the game's peer-to-peer socket (see [`is_peer_socket`]).
+    fn peer_port(s: Socket) -> Option<u16> {
+        let getsockname = GETSOCKNAME.get()?;
+        let mut name = [0u8; SOCKADDR_IN];
+        let mut len = SOCKADDR_IN as i32;
+        // SAFETY: a buffer of `len` bytes for the socket's address.
+        if unsafe { getsockname(s, name.as_mut_ptr(), &raw mut len) } != 0 {
+            return None;
+        }
+        let port = u16::from_be_bytes([name[2], name[3]]);
+        (u16::from_le_bytes([name[0], name[1]]) == AF_INET && crate::steam_sdr::is_game_peer_port(port)).then_some(port)
+    }
+
+    /// Runs `f` (this module's counting) leaving the thread's last error as it was. The game reads
+    /// `WSAGetLastError` right after a call (a receive under way says `WSA_IO_PENDING`, a socket
+    /// with nothing to read `WSAEWOULDBLOCK`), and `getsockname` or a memory read in between
+    /// would change it: a pending receive taken for a failed one breaks the game's connections.
+    fn quietly(f: impl FnOnce()) {
+        // SAFETY: plain calls on this thread's last error.
+        let error = unsafe { GetLastError() };
+        f();
+        unsafe { SetLastError(error) };
+    }
+
+    /// The first bytes of a packet the game sent or received (`data`, `len` bytes): enough
+    /// for its header (see `wire.rs`).
+    fn head(data: usize, len: usize) -> Vec<u8> {
+        if data == 0 || len == 0 {
+            return Vec::new();
+        }
+        crate::memory::read(data, len.min(super::READ_BYTES)).unwrap_or_default()
+    }
+
+    fn sent(s: Socket, to: *const u8, len: i32, data: usize, size: usize) {
+        if let Some(peer) = address(to, usize::try_from(len).unwrap_or(0)).filter(|_| is_peer_socket(s)) {
+            let packet = head(data, size);
+            with(|t| t.sent(peer, Instant::now(), &packet, size));
+        }
+    }
+
+    fn heard(s: Socket, from: *const u8, data: usize, size: usize) {
+        if let Some(peer) = address(from, SOCKADDR_IN).filter(|_| is_peer_socket(s)) {
+            let packet = head(data, size);
+            with(|t| t.heard(peer, Instant::now(), &packet, size));
+        }
+    }
+
+    /// A buffer's address and length, from the `WSABUF`s the game passed (one, as it does).
+    fn wsabuf(bufs: *const c_void, count: u32) -> Option<(usize, usize)> {
+        if bufs.is_null() || count != 1 {
+            return None;
+        }
+        // SAFETY: the game's one WSABUF, valid for this call.
+        let b = unsafe { &*bufs.cast::<WsaBuf>() };
+        (b.buf != 0).then_some((b.buf, b.len as usize))
+    }
+
+    /// The `OVERLAPPED`'s count of bytes done, which `WSAGetOverlappedResult` gives the game.
+    fn set_done(ov: *const c_void, n: usize) {
+        // SAFETY: the game's OVERLAPPED: Internal, then InternalHigh, the count.
+        unsafe { *ov.cast::<usize>().cast_mut().add(1) = n };
+    }
+
+    /// `len` bytes at `data`, sent from the peer socket to another player, in pieces if too
+    /// large to cross some connections whole.
+    fn pieces(s: Socket, data: usize, len: usize, to: *const u8, tolen: i32) -> Option<Vec<Vec<u8>>> {
+        if len <= crate::split::MAX_DATAGRAM || data == 0 || address(to, usize::try_from(tolen).unwrap_or(0)).is_none() || !is_peer_socket(s) {
+            return None;
+        }
+        // SAFETY: the game's packet, `len` bytes, valid for this call.
+        let packet = unsafe { std::slice::from_raw_parts(data as *const u8, len) };
+        let pieces = crate::split::split(NUMBER.fetch_add(1, Ordering::Relaxed), packet)?;
+        SPLIT.fetch_add(1, Ordering::Relaxed);
+        Some(pieces)
+    }
+
+    /// `n` bytes came into `buf` (room for `cap`) on `s`, from the address at `from`: if they're
+    /// a piece, or a server's address echo over SDR (`steam_sdr::echo_answer`), what the game
+    /// reads instead, and its length. A piece of a packet not yet complete becomes one zero byte,
+    /// too short to be any packet: the game drops it as it does any junk.
+    fn rewrite(s: Socket, from: *const u8, buf: usize, n: usize, cap: usize) -> Option<usize> {
+        if buf == 0 || n == 0 || n > cap {
+            return None;
+        }
+        // SAFETY: the `n` bytes the receive put in the game's buffer.
+        let packet = unsafe { std::slice::from_raw_parts(buf as *const u8, n) };
+        if let Some(answer) = crate::steam_sdr::echo_answer(packet, || address(from, SOCKADDR_IN), || peer_port(s)) {
+            if answer.len() > cap {
+                return None;
+            }
+            // SAFETY: the game's buffer has room for `cap` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(answer.as_ptr(), buf as *mut u8, answer.len()) };
+            return Some(answer.len());
+        }
+        if !crate::split::might_be_piece(packet) || !is_peer_socket(s) {
+            return None;
+        }
+        let peer = address(from, SOCKADDR_IN)?;
+        let arrived = JOINER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(Joiner::default)
+            .take(peer, packet, Instant::now());
+        let whole = match arrived {
+            Arrived::NotAPiece => return None,
+            Arrived::Whole(whole) if whole.len() <= cap => whole,
+            Arrived::Held | Arrived::Whole(_) => vec![0],
+        };
+        if whole.len() > 1 {
+            JOINED.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: the game's buffer has room for `cap` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(whole.as_ptr(), buf as *mut u8, whole.len()) };
+        Some(whole.len())
+    }
+
+    /// Before the game's packet from its peer-to-peer socket to a port of the server: a hello
+    /// (`keep::hello`), the first time and every [`HELLO_AGAIN`].
+    fn hello_first(s: Socket, to: *const u8, tolen: i32) {
+        let Some(dest) = address(to, usize::try_from(tolen).unwrap_or(0)) else {
+            return;
+        };
+        let server = TRACKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(|t| t.server);
+        if server != Some(*dest.ip()) || !is_peer_socket(s) {
+            return;
+        }
+        let due = {
+            let mut hellos = HELLOS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let hellos = hellos.get_or_insert_with(HashMap::new);
+            let due = hellos.get(&dest).is_none_or(|at| at.elapsed() >= HELLO_AGAIN);
+            if due {
+                if hellos.len() >= 64 {
+                    hellos.clear();
+                }
+                hellos.insert(dest, Instant::now());
+            }
+            due
+        };
+        if due {
+            let packet = crosscom_client_net::keep::hello();
+            unsafe { SendTo.call(s, packet.as_ptr(), packet.len() as i32, 0, to, tolen) };
+        }
+    }
+
+    fn send_to(s: Socket, buf: *const u8, len: i32, flags: i32, to: *const u8, tolen: i32) -> i32 {
+        if crate::steam_sdr::ours_now() {
+            return unsafe { SendTo.call(s, buf, len, flags, to, tolen) };
+        }
+        if !buf.is_null() && len > 0 {
+            let payload = unsafe { std::slice::from_raw_parts(buf, len as usize) };
+            match crate::steam_sdr::try_tx(s as usize, payload, to, tolen) {
+                crate::steam_sdr::TxAction::Sent(n) => {
+                    quietly(|| sent(s, to, tolen, buf as usize, len as usize));
+                    return n;
+                }
+                crate::steam_sdr::TxAction::LoopbackSelf => {
+                    if !to.is_null() && tolen >= SOCKADDR_IN as i32 {
+                        let mut lo = unsafe { *to.cast::<crate::steam_sdr::SockAddrIn>() };
+                        lo.sin_addr = [127, 0, 0, 1];
+                        return unsafe { SendTo.call(s, buf, len, flags, (&raw const lo).cast(), tolen) };
+                    }
+                }
+                crate::steam_sdr::TxAction::PassThrough => {}
+            }
+        }
+        let mut split = None;
+        quietly(|| {
+            hello_first(s, to, tolen);
+            sent(s, to, tolen, buf as usize, usize::try_from(len).unwrap_or(0));
+            split = pieces(s, buf as usize, usize::try_from(len).unwrap_or(0), to, tolen);
+        });
+        if let Some(split) = split {
+            for piece in &split {
+                let r = unsafe { SendTo.call(s, piece.as_ptr(), piece.len() as i32, flags, to, tolen) };
+                if r == SOCKET_ERROR {
+                    return r;
+                }
+            }
+            return len;
+        }
+        unsafe { SendTo.call(s, buf, len, flags, to, tolen) }
+    }
+
+    fn recv_from(s: Socket, buf: *mut u8, len: i32, flags: i32, from: *mut u8, fromlen: *mut i32) -> i32 {
+        if crate::steam_sdr::ours_now() {
+            return unsafe { RecvFrom.call(s, buf, len, flags, from, fromlen) };
+        }
+        loop {
+            let n = unsafe { RecvFrom.call(s, buf, len, flags, from, fromlen) };
+            if n == SOCKET_ERROR {
+                return n;
+            }
+            let mut out = Some(n);
+            quietly(|| {
+                crate::steam_sdr::rewrite_rx_from(from, fromlen);
+                heard(s, from, buf as usize, usize::try_from(n).unwrap_or(0));
+                crate::steam_sdr::note_server_rx(s, from, buf as usize, usize::try_from(n).unwrap_or(0));
+                if flags & MSG_PEEK == 0 {
+                    match rewrite(s, from, buf as usize, usize::try_from(n).unwrap_or(0), usize::try_from(len).unwrap_or(0)) {
+                        // A piece of a packet not yet complete: read the next one instead.
+                        Some(1) => out = None,
+                        Some(m) => out = i32::try_from(m).ok(),
+                        None => {}
+                    }
+                }
+            });
+            if let Some(n) = out {
+                return n;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wsa_send_to(s: Socket, bufs: *const c_void, count: u32, sent_bytes: *mut u32, flags: u32, to: *const u8, tolen: i32, ov: *mut c_void, done: *const c_void) -> i32 {
+        if crate::steam_sdr::ours_now() {
+            return unsafe { WsaSendTo.call(s, bufs, count, sent_bytes, flags, to, tolen, ov, done) };
+        }
+        // SDR's routing, for every send: the game sends its peer traffic with an OVERLAPPED (and no
+        // completion routine), so those went out on the real network when only sends without one
+        // were routed.
+        if let Some((data, size)) = wsabuf(bufs, count).filter(|&(_, size)| size > 0) {
+            // SAFETY: the game's packet, `size` bytes, valid for this call.
+            let payload = unsafe { std::slice::from_raw_parts(data as *const u8, size) };
+            match crate::steam_sdr::route_tx(s, payload, to, tolen) {
+                crate::steam_sdr::Route::PassThrough => {}
+                crate::steam_sdr::Route::LoopbackSelf => {
+                    // SAFETY: route_tx read a SOCKADDR_IN there.
+                    let mut lo = unsafe { to.cast::<crate::steam_sdr::SockAddrIn>().read_unaligned() };
+                    lo.sin_addr = [127, 0, 0, 1];
+                    return unsafe { WsaSendTo.call(s, bufs, count, sent_bytes, flags, (&raw const lo).cast(), tolen, ov, done) };
+                }
+                crate::steam_sdr::Route::Drop { bridge } => {
+                    quietly(|| sent(s, to, tolen, data, size));
+                    return sent_via_bridge(s, bridge, sent_bytes, flags, ov, done, size);
+                }
+                crate::steam_sdr::Route::Bridge { frame, bridge, twice, lan_too } => {
+                    crate::steam_sdr::to_bridge(&frame, bridge);
+                    if !lan_too {
+                        quietly(|| sent(s, to, tolen, data, size));
+                        if twice {
+                            crate::steam_sdr::to_bridge(&frame, bridge);
+                        }
+                        return sent_via_bridge(s, bridge, sent_bytes, flags, ov, done, size);
+                    }
+                    // A broadcast: its copy for the other players went to the bridge; the game's own
+                    // send goes on below, out on the LAN.
+                }
+            }
+        }
+        let mut split = None;
+        quietly(|| {
+            hello_first(s, to, tolen);
+            let (data, size) = wsabuf(bufs, count).unwrap_or((0, 0));
+            sent(s, to, tolen, data, size);
+            let mut sending = SENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sending = sending.get_or_insert_with(HashMap::new);
+            if !ov.is_null() {
+                sending.remove(&(ov as usize));
+            }
+            // With a completion routine, or too many under way, it goes whole.
+            if done.is_null() && sending.len() < MAX_SENDING {
+                split = wsabuf(bufs, count).and_then(|(buf, len)| Some((len, pieces(s, buf, len, to, tolen)?)));
+            }
+        });
+        let Some((whole, mut split)) = split else {
+            return unsafe { WsaSendTo.call(s, bufs, count, sent_bytes, flags, to, tolen, ov, done) };
+        };
+        // All but the last piece at once; the last with the game's OVERLAPPED, which tells the game
+        // when it's sent.
+        let last = split.pop().expect("a packet in pieces has two or more");
+        for piece in &split {
+            let r = unsafe { SendTo.call(s, piece.as_ptr(), piece.len() as i32, flags as i32, to, tolen) };
+            if r == SOCKET_ERROR {
+                return r;
+            }
+        }
+        let buf = Box::new(WsaBuf {
+            len: last.len() as u32,
+            buf: last.as_ptr() as usize,
+        });
+        let at: *const c_void = std::ptr::from_ref(&*buf).cast();
+        let whole = u32::try_from(whole).unwrap_or(u32::MAX);
+        let kept = Sending {
+            _kept: Some((last, buf)),
+            len: whole,
+        };
+        if !ov.is_null() {
+            // Kept until this OVERLAPPED is used again: the send may finish after this returns.
+            SENDING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(HashMap::new)
+                .insert(ov as usize, kept);
+            let result = unsafe { WsaSendTo.call(s, at, 1, sent_bytes, flags, to, tolen, ov, done) };
+            if result == 0 {
+                told_sent(sent_bytes, ov, whole);
+            }
+            return result;
+        }
+        let result = unsafe { WsaSendTo.call(s, at, 1, sent_bytes, flags, to, tolen, ov, done) };
+        drop(kept);
+        if result == 0 {
+            told_sent(sent_bytes, ov, whole);
+        }
+        result
+    }
+
+    /// Finishes the game's send of a `whole`-byte packet that went over SDR (or was dropped): the
+    /// game is told it was sent. With its OVERLAPPED, [`NO_OP`] goes to the bridge from the game's
+    /// own socket, so the send finishes as any other does (the game's event, `WSAGetOverlappedResult`).
+    #[allow(clippy::too_many_arguments)]
+    fn sent_via_bridge(s: Socket, bridge: SocketAddrV4, sent_bytes: *mut u32, flags: u32, ov: *mut c_void, done: *const c_void, whole: usize) -> i32 {
+        let whole = u32::try_from(whole).unwrap_or(u32::MAX);
+        if ov.is_null() {
+            told_sent(sent_bytes, ov, whole);
+            return 0;
+        }
+        let to = crate::steam_sdr::SockAddrIn {
+            sin_family: AF_INET as i16,
+            sin_port: bridge.port().to_be(),
+            sin_addr: bridge.ip().octets(),
+            sin_zero: [0; 8],
+        };
+        // Winsock copies the WSABUFs during the call; the bytes are a constant.
+        let buf = WsaBuf {
+            len: NO_OP.len() as u32,
+            buf: NO_OP.as_ptr() as usize,
+        };
+        quietly(|| {
+            let mut sending = SENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sending = sending.get_or_insert_with(HashMap::new);
+            // Should the game ever use fresh OVERLAPPEDs, the entries holding nothing go (all a lost
+            // one costs is the count the game is told).
+            if sending.len() >= 4 * MAX_SENDING {
+                sending.retain(|_, k| k._kept.is_some());
+            }
+            sending.insert(ov as usize, Sending { _kept: None, len: whole });
+        });
+        let result = unsafe { WsaSendTo.call(s, (&raw const buf).cast(), 1, sent_bytes, flags, (&raw const to).cast(), SOCKADDR_IN as i32, ov, done) };
+        if result == 0 {
+            told_sent(sent_bytes, ov, whole);
+        }
+        result
+    }
+
+    /// The game is told the whole packet was sent, not its last piece.
+    fn told_sent(sent_bytes: *mut u32, ov: *mut c_void, whole: u32) {
+        if !sent_bytes.is_null() {
+            // SAFETY: the game's count of bytes sent.
+            unsafe { *sent_bytes = whole };
+        }
+        if !ov.is_null() {
+            set_done(ov, whole as usize);
+        }
+    }
+
+    /// The receive started with `ov` completed: its sender (if it was the peer socket's) is
+    /// counted, and with `got` (the count the game reads) a piece is dealt with before the game
+    /// reads it.
+    fn completed(s: Socket, ov: usize, got: Option<*mut u32>) {
+        let recv = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut().and_then(|p| p.remove(&ov));
+        let Some(recv) = recv else { return };
+        // What came: the count the game is given, else the OVERLAPPED's (InternalHigh).
+        let n = match got.filter(|g| !g.is_null()) {
+            // SAFETY: the game's count of bytes received.
+            Some(g) => unsafe { *g as usize },
+            // SAFETY: the game's OVERLAPPED, whose receive completed.
+            None => unsafe { *(ov as *const usize).add(1) },
+        };
+        crate::steam_sdr::rewrite_rx_from(recv.from as *mut u8, std::ptr::null());
+        heard(s, recv.from as *const u8, recv.buf, n.min(recv.cap));
+        crate::steam_sdr::note_server_rx(s, recv.from as *const u8, recv.buf, n.min(recv.cap));
+        if let Some(got) = got.filter(|g| !g.is_null()) {
+            // SAFETY: the game's count of bytes received.
+            let n = unsafe { *got } as usize;
+            if let Some(m) = rewrite(s, recv.from as *const u8, recv.buf, n, recv.cap) {
+                unsafe { *got = m as u32 };
+                set_done(ov as *const c_void, m);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wsa_recv_from(s: Socket, bufs: *const c_void, count: u32, got: *mut u32, flags: *mut u32, from: *mut u8, fromlen: *mut i32, ov: *mut c_void, done: *const c_void) -> i32 {
+        if crate::steam_sdr::ours_now() {
+            return unsafe { WsaRecvFrom.call(s, bufs, count, got, flags, from, fromlen, ov, done) };
+        }
+        // The last receive with this OVERLAPPED is over (the game only starts another after).
+        if !ov.is_null() {
+            quietly(|| {
+                completed(s, ov as usize, None);
+                if let Some(sending) = SENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+                    sending.remove(&(ov as usize));
+                }
+            });
+        }
+        let result = unsafe { WsaRecvFrom.call(s, bufs, count, got, flags, from, fromlen, ov, done) };
+        quietly(|| {
+            // SAFETY: the game's flags, in and out.
+            let peek = !flags.is_null() && unsafe { *flags } & MSG_PEEK as u32 != 0;
+            let place = wsabuf(bufs, count).filter(|_| !peek);
+            if result == 0 {
+                let n = if got.is_null() { 0 } else { unsafe { *got as usize } };
+                let (buf, cap) = place.unwrap_or((0, 0));
+                crate::steam_sdr::rewrite_rx_from(from, fromlen);
+                heard(s, from, buf, n.min(cap));
+                crate::steam_sdr::note_server_rx(s, from, buf, n.min(cap));
+                // Done at once: what came is in the buffer now.
+                if let (Some((buf, cap)), false) = (place, got.is_null()) {
+                    // SAFETY: the game's count of bytes received.
+                    let n = unsafe { *got } as usize;
+                    if let Some(m) = rewrite(s, from, buf, n, cap) {
+                        unsafe { *got = m as u32 };
+                        if !ov.is_null() {
+                            set_done(ov, m);
+                        }
+                    }
+                }
+            } else if !ov.is_null() && !from.is_null() && (crate::steam_sdr::is_enabled() || is_peer_socket(s)) {
+                // Under way (or failed, then never completed: replaced by the next one). With SDR
+                // on, any socket's: the sender of what the bridge hands it is put right when the game
+                // asks how it went (`WSAGetOverlappedResult`), before it reads it.
+                let (buf, cap) = place.unwrap_or((0, 0));
+                let mut pending = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let pending = pending.get_or_insert_with(HashMap::new);
+                if pending.len() < 64 || pending.contains_key(&(ov as usize)) {
+                    pending.insert(ov as usize, Recv { from: from as usize, buf, cap });
+                }
+            }
+        });
+        result
+    }
+
+    fn wsa_get_overlapped_result(s: Socket, ov: *const c_void, got: *mut u32, wait: i32, flags: *mut u32) -> i32 {
+        let ok = unsafe { WsaGetOverlappedResult.call(s, ov, got, wait, flags) };
+        if ok != 0 && !ov.is_null() {
+            quietly(|| {
+                let whole = SENDING
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(|m| m.get(&(ov as usize)).map(|k| k.len));
+                match whole {
+                    Some(whole) => told_sent(got, ov.cast_mut(), whole),
+                    None => completed(s, ov as usize, Some(got)),
+                }
+            });
+        }
+        ok
+    }
+
+    fn proc(module: windows_sys::Win32::Foundation::HMODULE, name: &std::ffi::CStr) -> Option<Proc> {
+        unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+    }
+
+    /// Hooks ws2_32's sends and receives, and starts the thread that writes what they saw.
+    pub(crate) fn install(server: Option<String>) {
+        let module = unsafe { GetModuleHandleA(c"ws2_32.dll".as_ptr().cast()) };
+        if module.is_null() {
+            error!("ws2_32.dll isn't loaded; the game's traffic with other players isn't logged");
+            return;
+        }
+        let found = (
+            proc(module, c"getsockname"),
+            proc(module, c"sendto"),
+            proc(module, c"recvfrom"),
+            proc(module, c"WSASendTo"),
+            proc(module, c"WSARecvFrom"),
+            proc(module, c"WSAGetOverlappedResult"),
+        );
+        let (Some(gsn), Some(st), Some(rf), Some(wst), Some(wrf), Some(gor)) = found else {
+            error!("ws2_32.dll lacks a send or receive call; the game's traffic with other players isn't logged");
+            return;
+        };
+        // SAFETY: each is the ws2_32 function of that name, whose signature is the one given.
+        let result = unsafe {
+            let _ = GETSOCKNAME.set(std::mem::transmute::<Proc, GetSockNameFn>(gsn));
+            SendTo
+                .initialize(std::mem::transmute::<Proc, SendToFn>(st), send_to)
+                .and_then(|h| h.enable())
+                .and_then(|()| RecvFrom.initialize(std::mem::transmute::<Proc, RecvFromFn>(rf), recv_from)?.enable())
+                .and_then(|()| WsaSendTo.initialize(std::mem::transmute::<Proc, WsaSendToFn>(wst), wsa_send_to)?.enable())
+                .and_then(|()| WsaRecvFrom.initialize(std::mem::transmute::<Proc, WsaRecvFromFn>(wrf), wsa_recv_from)?.enable())
+                .and_then(|()| {
+                    WsaGetOverlappedResult
+                        .initialize(std::mem::transmute::<Proc, GetOverlappedResultFn>(gor), wsa_get_overlapped_result)?
+                        .enable()
+                })
+        };
+        if let Err(e) = result {
+            error!("Couldn't hook the game's sends and receives; its traffic with other players isn't logged: {e}");
+            return;
+        }
+        std::thread::spawn(move || watch(server));
+    }
+
+    /// The server's own UDP addresses (not players), and its IP (other ports there are the
+    /// relay), found again until known.
+    struct Server {
+        name: Option<String>,
+        own: Vec<SocketAddrV4>,
+        ip: Option<Ipv4Addr>,
+        next_try: Instant,
+    }
+
+    impl Server {
+        /// Looks the server's address up (quickly, by name) and then its own ports (from its
+        /// info, which may take a while or fail: tried again a minute later).
+        fn refresh(&mut self) {
+            let Some(name) = self.name.clone() else {
+                return;
+            };
+            if self.ip.is_none() {
+                use std::net::ToSocketAddrs;
+                let host = crosscom_client_common::http::address(&name).0;
+                self.ip = (host.as_str(), 0).to_socket_addrs().ok().and_then(|mut a| {
+                    a.find_map(|a| match a {
+                        SocketAddr::V4(a) => Some(*a.ip()),
+                        SocketAddr::V6(_) => None,
+                    })
+                });
+            }
+            if !self.own.is_empty() || Instant::now() < self.next_try {
+                return;
+            }
+            match crosscom_client_net::check::server_udp(&name) {
+                Ok(addresses) => {
+                    self.own = addresses
+                        .into_iter()
+                        .filter_map(|a| match a {
+                            SocketAddr::V4(a) => Some(a),
+                            SocketAddr::V6(_) => None,
+                        })
+                        .collect();
+                    self.ip = self.own.first().map(|a| *a.ip()).or(self.ip);
+                }
+                Err(_) => self.next_try = Instant::now() + Duration::from_secs(60),
+            }
+        }
+
+        /// Whether `peer` is the server itself (its sign-in ports, where the game's address
+        /// echo goes), not a player. Until its ports are known, anything at its address is
+        /// taken for it: the relay only carries players once they're in a lobby.
+        fn is_server(&self, peer: SocketAddrV4) -> bool {
+            self.own.contains(&peer) || (self.own.is_empty() && Some(*peer.ip()) == self.ip)
+        }
+
+        fn who(&self, peer: SocketAddrV4) -> String {
+            if Some(*peer.ip()) == self.ip {
+                format!("{peer} (a player, through the server's relay)")
+            } else {
+                peer.to_string()
+            }
+        }
+    }
+
+    /// Writes what the game's socket did, and the lobby and match it was in, as they change.
+    fn watch(server: Option<String>) {
+        let mut server = Server {
+            name: server,
+            own: Vec::new(),
+            ip: None,
+            next_try: Instant::now(),
+        };
+        let mut stage = crate::lobby::Stage::Menus;
+        // A stage is logged once it has held for a second look: the game writes a lobby's sizes
+        // in steps (the client then sets its minimum), which would log each step.
+        let mut seen = stage;
+        let mut said = (0, 0);
+        let mut said_at: Option<Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            server.refresh();
+            {
+                let mut t = TRACKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                t.get_or_insert_with(Tracker::default).set_server(server.ip);
+            }
+            let now = crate::lobby::stage();
+            let held = now == seen;
+            seen = now;
+            if held && now != stage {
+                info!("{}", now.describe());
+                // Out of the menus into a Quick Match lobby of its own: the search found none.
+                let hosts_quick_match = matches!(now, crate::lobby::Stage::Lobby(l) if l.host && l.kind == crate::lobby::Kind::QuickMatch);
+                if stage == crate::lobby::Stage::Menus && hosts_quick_match {
+                    crate::overlay::hosting_after_a_search();
+                }
+                stage = now;
+            }
+            let events = {
+                let mut t = TRACKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(t) = t.as_mut() else { continue };
+                t.tick(Instant::now())
+            };
+            for event in events.iter().filter(|e| !server.is_server(peer_of(e))) {
+                if matches!(event, super::Event::Packet { .. }) {
+                    log::debug!("{}", super::line(event, |p| server.who(p)));
+                } else {
+                    info!("{}", super::line(event, |p| server.who(p)));
+                }
+            }
+            // Large packets in pieces: said the first time, then once a minute while it goes on.
+            let pieces = (SPLIT.load(Ordering::Relaxed), JOINED.load(Ordering::Relaxed));
+            if pieces != said && said_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                info!(
+                    "Large packets between players: {} sent in pieces, {} put back together (some connections drop packets over {} bytes)",
+                    pieces.0,
+                    pieces.1,
+                    crate::split::MAX_DATAGRAM
+                );
+                said = pieces;
+                said_at = Some(Instant::now());
+            }
+        }
+    }
+
+    fn peer_of(event: &super::Event) -> SocketAddrV4 {
+        use super::Event;
+        match *event {
+            Event::Trying { peer, .. }
+            | Event::Answered { peer, .. }
+            | Event::NoAnswer { peer, .. }
+            | Event::Quiet { peer, .. }
+            | Event::Back { peer, .. }
+            | Event::Done { peer, .. }
+            | Event::FirstPacket { peer, .. }
+            | Event::Packet { peer, .. }
+            | Event::Stopped { peer, .. } => peer,
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use hooks::install;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: &str) -> SocketAddrV4 {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_player_who_answers_then_goes_quiet() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let peer = at("203.0.113.7:2346");
+        t.sent(peer, start, &[], 20);
+        assert_eq!(t.tick(start), vec![Event::Trying { peer, heard_first: false }]);
+        t.sent(peer, start + Duration::from_millis(500), &[], 20);
+        t.heard(peer, start + Duration::from_secs(1), &[], 20);
+        assert_eq!(
+            t.tick(start + Duration::from_secs(1)),
+            vec![Event::Answered {
+                peer,
+                after: Duration::from_secs(1)
+            }]
+        );
+        for i in 2..30 {
+            t.heard(peer, start + Duration::from_secs(i), &[], 20);
+        }
+        assert_eq!(t.tick(start + Duration::from_secs(30)), vec![]);
+        let quiet_at = start + Duration::from_secs(29) + QUIET;
+        assert_eq!(
+            t.tick(quiet_at),
+            vec![Event::Quiet {
+                peer,
+                after: Duration::from_secs(28),
+                quiet: QUIET
+            }]
+        );
+        assert_eq!(t.tick(quiet_at + Duration::from_secs(1)), vec![], "said once");
+        t.heard(peer, quiet_at + Duration::from_secs(2), &[], 20);
+        assert_eq!(
+            t.tick(quiet_at + Duration::from_secs(2)),
+            vec![Event::Back {
+                peer,
+                gap: QUIET + Duration::from_secs(2)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_player_who_never_answers() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let peer = at("198.51.100.4:41000");
+        for i in 0..20 {
+            t.sent(peer, start + Duration::from_millis(500 * i), &[], 20);
+        }
+        t.tick(start);
+        assert_eq!(t.tick(start + Duration::from_secs(9)), vec![]);
+        assert_eq!(t.tick(start + NO_ANSWER), vec![Event::NoAnswer { peer, sent: 20, after: NO_ANSWER }]);
+        assert_eq!(t.tick(start + NO_ANSWER + Duration::from_secs(1)), vec![], "said once");
+        let last = start + Duration::from_millis(500 * 19);
+        assert_eq!(
+            t.tick(last + FORGET),
+            vec![Event::Done {
+                peer,
+                sent: 20,
+                heard: 0,
+                lasted: Duration::from_millis(500 * 19),
+                wire: Default::default(),
+            }]
+        );
+        assert!(t.peers.is_empty());
+    }
+
+    #[test]
+    fn a_player_who_sends_first_and_is_answered() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let peer = at("192.0.2.9:2346");
+        t.heard(peer, start, &[], 20);
+        t.sent(peer, start + Duration::from_millis(100), &[], 20);
+        t.heard(peer, start + Duration::from_millis(200), &[], 20);
+        assert_eq!(
+            t.tick(start + Duration::from_secs(1)),
+            vec![Event::Trying { peer, heard_first: true }],
+            "no answer to report: it sent first"
+        );
+    }
+
+    #[test]
+    fn the_servers_reachability_check_is_no_player() {
+        let mut t = Tracker::default();
+        t.set_server(Some("144.202.110.74".parse().unwrap()));
+        let now = Instant::now();
+        let check = at("144.202.110.74:52024");
+        t.heard(check, now, &[], 20);
+        t.sent(check, now + Duration::from_millis(50), &[], 20);
+        t.heard(check, now + Duration::from_millis(90), &[], 20);
+        assert_eq!(t.tick(now + NO_ANSWER), vec![], "the server's check, answered by the game");
+        // A player through the relay: the game sends to its relay URL first.
+        let relayed = at("144.202.110.74:21300");
+        t.sent(relayed, now, &[], 20);
+        t.heard(relayed, now + Duration::from_millis(80), &[], 20);
+        assert_eq!(
+            t.tick(now + Duration::from_secs(1)),
+            vec![
+                Event::Trying {
+                    peer: relayed,
+                    heard_first: false
+                },
+                Event::Answered {
+                    peer: relayed,
+                    after: Duration::from_millis(80)
+                }
+            ]
+        );
+    }
+
+    /// A message between games of `body` bytes after its 9-byte head (see `wire.rs`).
+    fn message(body: u32) -> Vec<u8> {
+        let mut p = vec![0xd5, 0x03, 0x54, 0x01];
+        p.extend_from_slice(&body.to_le_bytes());
+        p.extend_from_slice(&[0x5a; 16]);
+        p
+    }
+
+    #[test]
+    fn says_which_game_stopped_sending_first() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let peer = at("203.0.113.7:21034");
+        let s = |ms: u64| start + Duration::from_millis(ms);
+        let probe = [0xa5, 0, 0xe8, 0xaa, 0xaa, 0x3a, 0xa2, 0x75, 2, 0, 0, 0, 0, 0];
+        t.sent(peer, s(0), &probe, 14);
+        let mut answer = probe;
+        answer[1] = 1;
+        t.heard(peer, s(400), &answer, 14);
+        let events = t.tick(s(400));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::FirstPacket { sent: true, bytes, .. } if bytes == "a5 00 e8 aa aa 3a a2 75 02 00 00 00")),
+            "{events:?}"
+        );
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::Packet { .. })).count(), 2, "{events:?}");
+        // Messages both ways; then this game stops, and the other a second and a half later.
+        t.sent(peer, s(600), &message(11), 20);
+        t.heard(peer, s(1000), &message(16), 25);
+        t.sent(peer, s(2100), &message(7), 16);
+        t.heard(peer, s(2200), &message(7), 16);
+        t.heard(peer, s(3700), &message(5), 14);
+        assert!(!t.tick(s(5000)).iter().any(|e| matches!(e, Event::Stopped { .. })), "not yet");
+        let events = t.tick(s(6700));
+        let stopped = events.iter().find(|e| matches!(e, Event::Stopped { .. })).expect("stopped");
+        assert_eq!(
+            line(stopped, |p| p.to_string()),
+            "Peer 203.0.113.7:21034: messages stopped after 3.1 s: this game stopped sending first, 1.6 s before the other. \
+             Sent 2 messages (36 bytes), 1 probes; received 3 messages (55 bytes), 1 probes. \
+             Last seconds (sent / received): -3 s 1m 20b 1p / 1p; -2 s - / 1m 25b; -1 s 1m 16b / 1m 16b; -0 s - / 1m 14b"
+        );
+        assert!(!t.tick(s(7000)).iter().any(|e| matches!(e, Event::Stopped { .. })), "said once");
+        // Messages again: a later stop is said too.
+        t.heard(peer, s(8000), &message(7), 16);
+        t.sent(peer, s(8100), &message(7), 16);
+        assert!(t.tick(s(11_200)).iter().any(|e| matches!(e, Event::Stopped { this_game_first: false, .. })));
+    }
+
+    #[test]
+    fn strangers_are_bounded() {
+        let mut t = Tracker::default();
+        let now = Instant::now();
+        for i in 0..200u16 {
+            t.heard(SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 1000 + i), now, &[], 20);
+        }
+        assert_eq!(t.peers.len(), MAX_PEERS);
+    }
+
+    #[test]
+    fn lines_say_what_happened() {
+        let peer = at("203.0.113.7:2346");
+        let who = |p: SocketAddrV4| p.to_string();
+        assert_eq!(
+            line(
+                &Event::NoAnswer {
+                    peer: at("192.168.2.154:2346"),
+                    sent: 10,
+                    after: Duration::from_secs(10)
+                },
+                who
+            ),
+            "Peer 192.168.2.154:2346: no answer after 10.0 s (10 packets sent) at its address on its own network, which only players on that network reach"
+        );
+        assert_eq!(
+            line(
+                &Event::NoAnswer {
+                    peer,
+                    sent: 12,
+                    after: Duration::from_secs(10)
+                },
+                who
+            ),
+            "Peer 203.0.113.7:2346: no answer after 10.0 s (12 packets sent): the routers between don't let its packets through"
+        );
+        assert_eq!(
+            line(
+                &Event::Done {
+                    peer,
+                    sent: 5,
+                    heard: 3,
+                    lasted: Duration::from_secs(125),
+                    wire: Default::default(),
+                },
+                who
+            ),
+            "Peer 203.0.113.7:2346: done (5 packets sent, 3 received, over 2 min 5 s)"
+        );
+    }
+}
